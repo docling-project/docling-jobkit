@@ -42,6 +42,7 @@ from docling_jobkit.orchestrators.rq.orchestrator import (
 )
 from docling_jobkit.orchestrators.serialization import make_msgpack_safe
 from docling_jobkit.public_errors import build_public_task_error
+from docling_jobkit.redis_urls import create_sync_client
 
 _log = logging.getLogger(__name__)
 
@@ -281,7 +282,7 @@ class CustomRQWorker(SimpleWorker):
         key = f"{self.orchestrator_config.heartbeat_key_prefix}:{job_id}"
         conn = None
         try:
-            conn = sync_redis.Redis.from_url(self.orchestrator_config.redis_url)
+            conn = self._create_heartbeat_connection()
             # Write immediately so the key exists before the first watchdog scan.
             conn.set(key, "1", ex=_HEARTBEAT_TTL)
             while not stop_event.wait(timeout=_HEARTBEAT_INTERVAL):
@@ -295,7 +296,7 @@ class CustomRQWorker(SimpleWorker):
                         conn.close()
                     except Exception:
                         pass
-                    conn = sync_redis.Redis.from_url(self.orchestrator_config.redis_url)
+                    conn = self._create_heartbeat_connection()
         except Exception as e:
             _log.error(f"Heartbeat thread error for {job_id}: {e}")
         finally:
@@ -304,6 +305,24 @@ class CustomRQWorker(SimpleWorker):
                     conn.close()
                 except Exception:
                     pass
+
+    def _create_heartbeat_connection(self) -> sync_redis.Redis:
+        """Create the Redis connection used for heartbeat writes.
+
+        Uses the same URL (and Sentinel/TLS configuration) as the orchestrator.
+        """
+        return create_sync_client(
+            self.orchestrator_config.redis_url,
+            base_connection_kwargs={
+                "socket_timeout": self.orchestrator_config.redis_socket_timeout,
+                "socket_connect_timeout": (
+                    self.orchestrator_config.redis_socket_connect_timeout
+                ),
+                "health_check_interval": (
+                    self.orchestrator_config.redis_health_check_interval
+                ),
+            },
+        )
 
     def perform_job(self, job, queue):
         stop_event = threading.Event()

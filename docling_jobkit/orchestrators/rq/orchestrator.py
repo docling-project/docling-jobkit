@@ -37,6 +37,7 @@ from docling_jobkit.orchestrators.base_orchestrator import (
     TaskNotFoundError,
 )
 from docling_jobkit.orchestrators.serialization import dump_model_with_secrets
+from docling_jobkit.redis_urls import create_async_client, create_sync_client
 
 _log = logging.getLogger(__name__)
 
@@ -103,16 +104,23 @@ def _encode_document_stream(source: "DocumentStream") -> str:
 
 class RQOrchestrator(BaseOrchestrator):
     @staticmethod
+    def _redis_connection_kwargs(
+        config: RQOrchestratorConfig,
+    ) -> dict[str, Any]:
+        """Default connection kwargs shared by all Redis clients of a config."""
+        return {
+            "max_connections": config.redis_max_connections,
+            "socket_timeout": config.redis_socket_timeout,
+            "socket_connect_timeout": config.redis_socket_connect_timeout,
+            "health_check_interval": config.redis_health_check_interval,
+        }
+
+    @staticmethod
     def make_rq_queue(config: RQOrchestratorConfig) -> tuple[redis.Redis, Queue]:
-        # Create connection pool with configurable size
-        pool = redis.ConnectionPool.from_url(
+        conn = create_sync_client(
             config.redis_url,
-            max_connections=config.redis_max_connections,
-            socket_timeout=config.redis_socket_timeout,
-            socket_connect_timeout=config.redis_socket_connect_timeout,
-            health_check_interval=config.redis_health_check_interval,
+            base_connection_kwargs=RQOrchestrator._redis_connection_kwargs(config),
         )
-        conn = redis.Redis(connection_pool=pool)
         rq_queue = Queue(
             config.queue_name,
             connection=conn,
@@ -121,9 +129,11 @@ class RQOrchestrator(BaseOrchestrator):
             failure_ttl=config.failure_ttl,
         )
         _log.info(
-            f"RQ Redis connection pool initialized with max_connections="
-            f"{config.redis_max_connections}, socket_timeout={config.redis_socket_timeout}, "
-            f"socket_connect_timeout={config.redis_socket_connect_timeout}"
+            f"RQ Redis connection initialized (url scheme: "
+            f"{config.redis_url.split('://')[0] if '://' in config.redis_url else 'unknown'}, "
+            f"max_connections={config.redis_max_connections}, "
+            f"socket_timeout={config.redis_socket_timeout}, "
+            f"socket_connect_timeout={config.redis_socket_connect_timeout})"
         )
         return conn, rq_queue
 
@@ -138,21 +148,15 @@ class RQOrchestrator(BaseOrchestrator):
         self._redis_gate = RedisCallerGate(self.config.redis_gate_concurrency)
         self._redis_conn, self._rq_queue = self.make_rq_queue(self.config)
 
-        # Create async connection pool with same configuration
-        self._async_redis_pool = async_redis.ConnectionPool.from_url(
+        # Create async connection with same configuration
+        self._async_redis_conn = create_async_client(
             self.config.redis_url,
-            max_connections=config.redis_max_connections,
-            socket_timeout=config.redis_socket_timeout,
-            socket_connect_timeout=config.redis_socket_connect_timeout,
-            health_check_interval=config.redis_health_check_interval,
-        )
-        self._async_redis_conn = async_redis.Redis(
-            connection_pool=self._async_redis_pool
+            base_connection_kwargs=RQOrchestrator._redis_connection_kwargs(config),
         )
         self._task_result_keys: dict[str, str] = {}
         self._rq_job_function = "docling_jobkit.orchestrators.rq.worker.docling_task"
         _log.info(
-            f"RQ async Redis connection pool initialized with max_connections="
+            f"RQ async Redis connection initialized with max_connections="
             f"{config.redis_max_connections}"
         )
 
@@ -837,14 +841,18 @@ class RQOrchestrator(BaseOrchestrator):
         )
 
     async def close(self):
-        """Close Redis connection pools and release resources."""
+        """Close Redis connections and release resources."""
         try:
-            # Close async connection pool
+            # Close async client; sentinel clients own their pool, while
+            # directly created clients only close their explicit pool here.
             await self._async_redis_conn.aclose()
-            await self._async_redis_pool.aclose()
-            _log.info("Async Redis connection pool closed")
+            if not getattr(self._async_redis_conn, "auto_close_connection_pool", True):
+                pool = getattr(self._async_redis_conn, "connection_pool", None)
+                if pool is not None:
+                    await pool.aclose()
+            _log.info("Async Redis connection closed")
         except Exception as e:
-            _log.error(f"Error closing async Redis connection pool: {e}")
+            _log.error(f"Error closing async Redis connection: {e}")
 
         try:
             # Close sync connection pool
