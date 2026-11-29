@@ -3,6 +3,7 @@ import base64
 import datetime
 import json
 import logging
+import mimetypes
 import uuid
 import warnings
 from pathlib import Path
@@ -42,9 +43,84 @@ from docling_jobkit.redis_urls import create_async_client, create_sync_client
 _log = logging.getLogger(__name__)
 
 
+def _normalize_mimetype(mimetype: str) -> Optional[str]:
+    """Normalize a mimetype for routing: lowercase, strip parameters."""
+    if not mimetype:
+        return None
+    return mimetype.split(";", 1)[0].strip().lower() or None
+
+
+def _guess_mimetype_from_name(filename: str) -> Optional[str]:
+    """Best-effort mimetype from a filename/URL (for sources without one)."""
+    if not filename:
+        return None
+    guessed, _ = mimetypes.guess_type(filename)
+    return _normalize_mimetype(guessed) if guessed else None
+
+
+def _validate_queue_routing(
+    routing: Optional[dict[str, str]],
+) -> dict[str, str]:
+    """Validate the queue-routing override map.
+
+    Keys are mimetype patterns (exact, ``type/*`` or ``*/*``), values are
+    queue names. Returns an empty dict when unset/empty; logs a warning and
+    degrades to single-queue behavior on invalid entries rather than failing
+    the orchestrator.
+    """
+    if not routing:
+        return {}
+    valid: dict[str, str] = {}
+    for pattern, queue in routing.items():
+        pattern_clean = (pattern or "").strip().lower()
+        queue_clean = (queue or "").strip()
+        if not pattern_clean or not queue_clean:
+            _log.warning(
+                "Ignoring invalid queue-routing entry %r -> %r", pattern, queue
+            )
+            continue
+        if pattern_clean != "*/*" and (
+            pattern_clean.count("/") != 1
+            or (pattern_clean.endswith("/*") is False and "*" in pattern_clean)
+        ):
+            _log.warning(
+                "Ignoring queue-routing pattern %r (must be a mimetype, "
+                "'type/*' or '*/*')",
+                pattern,
+            )
+            continue
+        valid[pattern_clean] = queue_clean
+    return valid
+
+
+def _match_queue_routing(
+    mimetype: str, routing: dict[str, str]
+) -> Optional[str]:
+    """Match a normalized mimetype against the routing map.
+
+    Exact match first, then ``type/*``, then ``*/*``; iteration follows the
+    map's insertion order and the first matching pattern wins.
+    """
+    for pattern, queue in routing.items():
+        if pattern == mimetype:
+            return queue
+    mime_type = mimetype.split("/", 1)[0]
+    for pattern, queue in routing.items():
+        if pattern == f"{mime_type}/*":
+            return queue
+    if "*/*" in routing:
+        return routing["*/*"]
+    return None
+
+
 class RQOrchestratorConfig(BaseModel):
     redis_url: str = "redis://localhost:6379/"
     queue_name: str = "convert"
+    # Optional per-mimetype queue routing: maps mimetype patterns to queue
+    # names, e.g. {"video/*": "gpu-queue", "image/*": "gpu-queue"}. Only the
+    # listed patterns divert from queue_name; everything else is enqueued to
+    # queue_name as before. Unset/empty/invalid -> single-queue behavior.
+    queue_routing_override: Optional[dict[str, str]] = None
     results_ttl: int = 3_600 * 4
     failure_ttl: int = 3_600 * 4
     job_timeout: int = 3_600 * 4  # RQ death penalty per job; -1 disables it
@@ -148,6 +224,31 @@ class RQOrchestrator(BaseOrchestrator):
         self._redis_gate = RedisCallerGate(self.config.redis_gate_concurrency)
         self._redis_conn, self._rq_queue = self.make_rq_queue(self.config)
 
+        # Queue routing: validate the override map and pre-build one Queue
+        # object per target (default + all routed names), sharing this
+        # orchestrator's connection and the same timeout/TTL settings.
+        self._queue_routing = _validate_queue_routing(
+            self.config.queue_routing_override
+        )
+        self._rq_queues: dict[str, Queue] = {self.config.queue_name: self._rq_queue}
+        for routed_queue in self._queue_routing.values():
+            if routed_queue not in self._rq_queues:
+                self._rq_queues[routed_queue] = Queue(
+                    routed_queue,
+                    connection=self._redis_conn,
+                    default_timeout=config.job_timeout,
+                    result_ttl=config.results_ttl,
+                    failure_ttl=config.failure_ttl,
+                )
+        if self._queue_routing:
+            routing_desc = ", ".join(
+                f"{pattern} -> '{queue}'" for pattern, queue in self._queue_routing.items()
+            )
+            _log.info(
+                f"RQ queue routing override active: {routing_desc}; "
+                f"default queue '{self.config.queue_name}'"
+            )
+
         # Create async connection with same configuration
         self._async_redis_conn = create_async_client(
             self.config.redis_url,
@@ -177,6 +278,7 @@ class RQOrchestrator(BaseOrchestrator):
         metadata: dict[str, Any] | None = None,
         targets: list[TaskTarget] | None = None,
         target_document_version: str | None = None,
+        source_mimetypes: Optional[list[str]] = None,
     ) -> Task:
         resolved_targets = self._resolve_enqueue_targets(target, targets)
         self._validate_targets(resolved_targets)
@@ -223,8 +325,38 @@ class RQOrchestrator(BaseOrchestrator):
                 allow_external_plugins=self.config.allow_external_plugins,
             )
             task_data = dump_model_with_secrets(task, serialize_as_any=True)
+
+            # Queue routing: the first source that matches an override pattern
+            # sends the whole task to its queue (a task is one RQ job, so it
+            # cannot be split across queues); everything else goes to the
+            # default queue.
+            target_queue = self.config.queue_name
+            routed_from: Optional[str] = None
+            if self._queue_routing:
+                for idx, src in enumerate(rq_sources):
+                    mimetype = None
+                    if source_mimetypes and idx < len(source_mimetypes):
+                        mimetype = _normalize_mimetype(source_mimetypes[idx])
+                    if not mimetype:
+                        mimetype = _guess_mimetype_from_name(
+                            getattr(src, "filename", "") or ""
+                        )
+                    if not mimetype:
+                        continue
+                    matched = _match_queue_routing(mimetype, self._queue_routing)
+                    if matched is not None:
+                        target_queue = matched
+                        routed_from = mimetype
+                        break
+            enqueue_queue = self._rq_queues.get(target_queue, self._rq_queue)
+            _log.info(
+                f"Task {task_id} enqueued to queue '{target_queue}'"
+                + (f" (routed {routed_from})" if routed_from else "")
+                + f"; sources: {[getattr(s, 'filename', '?') for s in rq_sources]}"
+            )
+
             await asyncio.to_thread(
-                self._rq_queue.enqueue,
+                enqueue_queue.enqueue,
                 self._rq_job_function,
                 kwargs={"task_data": task_data},
                 job_id=task_id,
@@ -236,7 +368,12 @@ class RQOrchestrator(BaseOrchestrator):
             return task
 
     async def queue_size(self) -> int:
-        return self._rq_queue.count
+        # Aggregate across the default queue and every routed target so the
+        # reported depth covers all queues tasks may land in.
+        total = 0
+        for queue in self._rq_queues.values():
+            total += queue.count
+        return total
 
     async def _refresh_task_from_rq(self, task_id: str) -> None:
         task = await self.get_raw_task(task_id=task_id)
@@ -286,7 +423,7 @@ class RQOrchestrator(BaseOrchestrator):
         async with self._redis_gate.acquire(
             self.config.redis_gate_status_poll_wait_timeout
         ):
-            _log.info(f"Task {task_id} status check")
+            _log.debug(f"Task {task_id} status check")
 
             task_from_redis = await self._get_task_from_redis(task_id)
             if task_from_redis is not None and task_from_redis.is_completed():
