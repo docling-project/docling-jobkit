@@ -68,26 +68,20 @@ def test_rediss_sentinel_enables_tls_for_both():
 
 
 def test_tls_params_shared_with_sentinel_connections():
-    spec = parse_redis_url(
-        "rediss+sentinel://h1:26379/mymaster?ssl_ca_certs=/ca.pem"
-    )
+    spec = parse_redis_url("rediss+sentinel://h1:26379/mymaster?ssl_ca_certs=/ca.pem")
     assert spec.connection_kwargs["ssl_ca_certs"] == "/ca.pem"
     assert spec.sentinel_kwargs["ssl_ca_certs"] == "/ca.pem"
 
 
 def test_sentinel_ssl_false_disables_sentinel_tls_only():
-    spec = parse_redis_url(
-        "rediss+sentinel://h1:26379/mymaster?sentinel_ssl=false"
-    )
+    spec = parse_redis_url("rediss+sentinel://h1:26379/mymaster?sentinel_ssl=false")
     assert spec.is_ssl is True
     assert spec.connection_kwargs["ssl"] is True
     assert spec.sentinel_kwargs["ssl"] is False
 
 
 def test_ipv6_sentinel_hosts():
-    spec = parse_redis_url(
-        "redis+sentinel://[::1]:26379,[2001:db8::1]:26379/mymaster"
-    )
+    spec = parse_redis_url("redis+sentinel://[::1]:26379,[2001:db8::1]:26379/mymaster")
     assert spec.sentinels == [("::1", 26379), ("2001:db8::1", 26379)]
 
 

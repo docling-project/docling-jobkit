@@ -97,9 +97,7 @@ def _validate_queue_routing(
     return valid
 
 
-def _match_queue_routing(
-    mimetype: str, routing: dict[str, str]
-) -> Optional[str]:
+def _match_queue_routing(mimetype: str, routing: dict[str, str]) -> Optional[str]:
     """Match a normalized mimetype against the routing map.
 
     Exact match first, then ``type/*``, then ``*/*``; iteration follows the
@@ -263,7 +261,8 @@ class RQOrchestrator(BaseOrchestrator):
                 )
         if self._queue_routing:
             routing_desc = ", ".join(
-                f"{pattern} -> '{queue}'" for pattern, queue in self._queue_routing.items()
+                f"{pattern} -> '{queue}'"
+                for pattern, queue in self._queue_routing.items()
             )
             _log.info(
                 f"RQ queue routing override active: {routing_desc}; "
