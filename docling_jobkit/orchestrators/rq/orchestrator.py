@@ -38,7 +38,11 @@ from docling_jobkit.orchestrators.base_orchestrator import (
     TaskNotFoundError,
 )
 from docling_jobkit.orchestrators.serialization import dump_model_with_secrets
-from docling_jobkit.redis_urls import create_async_client, create_sync_client
+from docling_jobkit.redis_urls import (
+    create_async_client,
+    create_sync_client,
+    parse_redis_url,
+)
 
 _log = logging.getLogger(__name__)
 
@@ -143,6 +147,15 @@ class RQOrchestratorConfig(BaseModel):
     presigned_config: PresignedConfig | None = None
     allowed_target_kinds: Optional[set[str]] = None
     allow_external_plugins: bool = False
+
+    @model_validator(mode="after")
+    def validate_redis_url(self) -> "RQOrchestratorConfig":
+        """Fail at startup on an unparsable URL instead of at first use."""
+        try:
+            parse_redis_url(self.redis_url)
+        except ValueError as exc:
+            raise ValueError(f"Invalid redis_url: {exc}") from exc
+        return self
 
     @model_validator(mode="after")
     def resolve_redis_gate_concurrency(self) -> "RQOrchestratorConfig":
@@ -704,13 +717,20 @@ class RQOrchestrator(BaseOrchestrator):
         expected, not a failure. A dead connection is still detected through
         the PING health check and TCP keepalive. Same approach as the Ray
         orchestrator's subscriber (ray/redis_helper.py).
+
+        Built through the shared client factory so Sentinel/TLS URLs
+        (``rediss+sentinel://``) work; the pubsub-specific kwargs apply to
+        both the sentinel and the master connections (sentinel connections
+        still get the finite default socket timeout from the factory).
         """
-        return async_redis.Redis.from_url(
+        return create_async_client(
             self.config.redis_url,
-            socket_timeout=None,
-            socket_connect_timeout=self.config.redis_socket_connect_timeout,
-            socket_keepalive=True,
-            health_check_interval=_PUBSUB_HEALTH_CHECK_INTERVAL,
+            base_connection_kwargs={
+                "socket_timeout": None,
+                "socket_connect_timeout": self.config.redis_socket_connect_timeout,
+                "socket_keepalive": True,
+                "health_check_interval": _PUBSUB_HEALTH_CHECK_INTERVAL,
+            },
         )
 
     async def _listen_for_updates(self) -> None:

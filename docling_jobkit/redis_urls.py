@@ -24,6 +24,7 @@ schemes:
 
 from __future__ import annotations
 
+import inspect
 import logging
 from typing import Any, Mapping, Optional
 from urllib.parse import parse_qs, unquote, urlparse
@@ -97,16 +98,27 @@ def _cast_param(name: str, value: str) -> Any:
 
 
 def _parse_sentinel_hosts(netloc: str) -> list[tuple[str, int]]:
-    """Parse ``host1:26379,host2:26379`` (userinfo already stripped)."""
+    """Parse ``host1:26379,host2:26379`` (userinfo already stripped).
+
+    Bracketed IPv6 hosts (``[::1]:26379``) are handled by splitting on the
+    closing bracket instead of the first colon.
+    """
     hosts: list[tuple[str, int]] = []
     for part in netloc.split(","):
         part = unquote(part.strip())
         if not part:
             continue
-        host, _, port = part.partition(":")
+        if part.startswith("["):
+            host, sep, rest = part.partition("]")
+            if not sep:
+                raise ValueError(f"Invalid Sentinel host entry {part!r} in URL.")
+            host = host[1:]
+            port_str = rest[1:] if rest.startswith(":") else ""
+        else:
+            host, _, port_str = part.partition(":")
         if not host:
             raise ValueError(f"Invalid Sentinel host entry {part!r} in URL.")
-        hosts.append((host, int(port) if port else DEFAULT_SENTINEL_PORT))
+        hosts.append((host, int(port_str) if port_str else DEFAULT_SENTINEL_PORT))
     if not hosts:
         raise ValueError("Sentinel URL must contain at least one host.")
     return hosts
@@ -128,6 +140,7 @@ def parse_redis_url(
     base = dict(base_connection_kwargs or {})
 
     if scheme in DIRECT_SCHEMES:
+        _reject_unknown_kwargs(base, target="connection")
         return RedisTargetSpec(
             url=url,
             is_sentinel=False,
@@ -172,7 +185,17 @@ def parse_redis_url(
             sentinel_kwargs[tls_param] = connection_kwargs[tls_param]
     sentinel_kwargs.setdefault("ssl", is_ssl)
 
-    service_name = parsed.path.lstrip("/")
+    # Sentinel connections need a finite socket timeout: master discovery
+    # blocks indefinitely on a non-responding sentinel otherwise. The URL's
+    # ``sentinel_socket_timeout`` wins; otherwise a non-None value from the
+    # base kwargs is inherited; otherwise a conservative default. The
+    # master/replica socket_timeout is untouched (pubsub subscribers
+    # legitimately use None).
+    if "socket_timeout" not in sentinel_kwargs:
+        base_timeout = connection_kwargs.get("socket_timeout")
+        sentinel_kwargs["socket_timeout"] = base_timeout if base_timeout else 5.0
+
+    service_name = unquote(parsed.path.lstrip("/"))
     if not service_name:
         raise ValueError(
             "Sentinel URL must include the master name in its path, e.g. "
@@ -180,6 +203,11 @@ def parse_redis_url(
         )
 
     hosts = _parse_sentinel_hosts(parsed.netloc.rsplit("@", 1)[-1])
+
+    # Fail loudly (and early) on parameters redis-py does not understand
+    # instead of leaking a TypeError from client construction.
+    _reject_unknown_kwargs(connection_kwargs, target="connection")
+    _reject_unknown_kwargs(sentinel_kwargs, target="sentinel")
 
     return RedisTargetSpec(
         url=url,
@@ -190,6 +218,18 @@ def parse_redis_url(
         connection_kwargs=connection_kwargs,
         sentinel_kwargs=sentinel_kwargs,
     )
+
+
+def _reject_unknown_kwargs(kwargs: Mapping[str, Any], *, target: str) -> None:
+    """Reject URL/base parameters that redis-py does not understand."""
+    unknown = sorted(k for k in kwargs if k not in _REDIS_CLIENT_KWARGS)
+    if unknown:
+        raise ValueError(
+            f"Unknown {target} Redis URL parameter(s): {', '.join(unknown)}"
+        )
+
+
+_REDIS_CLIENT_KWARGS = frozenset(inspect.signature(redis.Redis.__init__).parameters)
 
 
 def create_sync_client(
@@ -217,7 +257,12 @@ def create_sync_client(
         spec.is_ssl,
     )
     assert spec.service_name is not None
-    return manager.master_for(spec.service_name)
+    client = manager.master_for(spec.service_name)
+    # The pool is created per manager; without this flag close() would leave
+    # it (and its connections) behind — relevant for per-job clients such as
+    # the worker heartbeat.
+    client.auto_close_connection_pool = True
+    return client
 
 
 def create_async_client(
@@ -229,7 +274,9 @@ def create_async_client(
     spec = parse_redis_url(url, base_connection_kwargs=base_connection_kwargs)
     if not spec.is_sentinel:
         pool = async_redis.ConnectionPool.from_url(spec.url, **spec.connection_kwargs)
-        return async_redis.Redis(connection_pool=pool)
+        client = async_redis.Redis(connection_pool=pool)
+        client.auto_close_connection_pool = True
+        return client
 
     manager = async_redis.sentinel.Sentinel(
         spec.sentinels,
@@ -237,4 +284,6 @@ def create_async_client(
         **spec.connection_kwargs,
     )
     assert spec.service_name is not None
-    return manager.master_for(spec.service_name)
+    client = manager.master_for(spec.service_name)
+    client.auto_close_connection_pool = True
+    return client
