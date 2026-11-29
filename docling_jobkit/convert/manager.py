@@ -9,7 +9,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any, Callable, Literal, Optional, Type, TypedDict, Union
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, PositiveInt, model_validator
 
 from docling.backend.docling_parse_backend import (
     DoclingParseDocumentBackend,
@@ -18,7 +18,11 @@ from docling.backend.docling_parse_backend import (
 from docling.backend.pdf_backend import PdfDocumentBackend
 from docling.backend.pypdfium2_backend import PyPdfiumDocumentBackend
 from docling.datamodel import vlm_model_specs
-from docling.datamodel.backend_options import EpubBackendOptions, HTMLBackendOptions
+from docling.datamodel.backend_options import (
+    EpubBackendOptions,
+    HTMLBackendOptions,
+    ThreadedDoclingParseBackendOptions,
+)
 from docling.datamodel.base_models import DocumentStream, InputFormat
 from docling.datamodel.chart_extraction_options import ChartExtractionVlmEngineOptions
 from docling.datamodel.document import ConversionResult
@@ -247,6 +251,23 @@ class DoclingConverterManagerConfig(BaseModel):
     layout_batch_size: Optional[int] = None
     table_batch_size: Optional[int] = None
     batch_polling_interval_seconds: Optional[float] = None
+
+    # Threaded docling-parse backend
+    pdf_parser_max_concurrent_results: Optional[PositiveInt] = Field(
+        default=None,
+        description=(
+            "Pages the threaded docling-parse backend decodes ahead of the "
+            "pipeline. Lower values bound peak memory on large PDFs. None keeps "
+            "the docling-parse default."
+        ),
+    )
+    pdf_parser_threads: Optional[PositiveInt] = Field(
+        default=None,
+        description=(
+            "Parser threads for the threaded docling-parse backend. None keeps "
+            "the docling default."
+        ),
+    )
 
     # === NEW: Preset and Engine Control ===
 
@@ -2029,6 +2050,20 @@ class DoclingConverterManager:
 
         return backend
 
+    def _parse_backend_options(
+        self, backend: type[PdfDocumentBackend]
+    ) -> Optional[ThreadedDoclingParseBackendOptions]:
+        # A new object per call: PdfFormatOption's validator edits the one it gets.
+        if backend is not ThreadedDoclingParseDocumentBackend or (
+            self.config.pdf_parser_max_concurrent_results is None
+            and self.config.pdf_parser_threads is None
+        ):
+            return None
+        return ThreadedDoclingParseBackendOptions(
+            max_concurrent_results=self.config.pdf_parser_max_concurrent_results,
+            parser_threads=self.config.pdf_parser_threads,
+        )
+
     def _parse_vlm_pdf_opts(
         self, request: ConvertDocumentsOptions, artifacts_path: Optional[Path]
     ) -> VlmPipelineOptions:
@@ -2174,6 +2209,7 @@ class DoclingConverterManager:
             pdf_format_option = PdfFormatOption(
                 pipeline_options=pipeline_options,
                 backend=backend,
+                backend_options=self._parse_backend_options(backend),
             )
 
         elif pipeline == ProcessingPipeline.VLM:
@@ -2183,6 +2219,7 @@ class DoclingConverterManager:
                 pipeline_cls=VlmPipeline,
                 pipeline_options=pipeline_options,
                 backend=backend,
+                backend_options=self._parse_backend_options(backend),
             )
         else:
             raise NotImplementedError(f"The pipeline {pipeline} is not implemented.")
