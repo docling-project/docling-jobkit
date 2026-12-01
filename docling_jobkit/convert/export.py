@@ -245,6 +245,7 @@ def _materialize_document_exports(
     md_page_break_placeholder: str,
     md_compact_tables: bool,
     bundle_resources: bool,
+    doc_filename: str | None = None,
 ) -> list[_ExportedArtifactFile]:
     """Write the requested export formats to ``output_dir`` and return their files.
 
@@ -260,7 +261,7 @@ def _materialize_document_exports(
     output_dir.mkdir(parents=True, exist_ok=True)
     artifacts_dir = Path("artifacts")
     generated: list[_ExportedArtifactFile] = []
-    doc_filename = exportable_document.file.stem
+    doc_filename = doc_filename or exportable_document.file.stem
 
     if export_json:
         fname = output_dir / f"{doc_filename}.json"
