@@ -3,6 +3,7 @@ import base64
 import datetime
 import json
 import logging
+import mimetypes
 import uuid
 import warnings
 from pathlib import Path
@@ -37,13 +38,91 @@ from docling_jobkit.orchestrators.base_orchestrator import (
     TaskNotFoundError,
 )
 from docling_jobkit.orchestrators.serialization import dump_model_with_secrets
+from docling_jobkit.redis_urls import (
+    create_async_client,
+    create_sync_client,
+    parse_redis_url,
+)
 
 _log = logging.getLogger(__name__)
+
+
+def _normalize_mimetype(mimetype: str) -> Optional[str]:
+    """Normalize a mimetype for routing: lowercase, strip parameters."""
+    if not mimetype:
+        return None
+    return mimetype.split(";", 1)[0].strip().lower() or None
+
+
+def _guess_mimetype_from_name(filename: str) -> Optional[str]:
+    """Best-effort mimetype from a filename/URL (for sources without one)."""
+    if not filename:
+        return None
+    guessed, _ = mimetypes.guess_type(filename)
+    return _normalize_mimetype(guessed) if guessed else None
+
+
+def _validate_queue_routing(
+    routing: Optional[dict[str, str]],
+) -> dict[str, str]:
+    """Validate the queue-routing override map.
+
+    Keys are mimetype patterns (exact, ``type/*`` or ``*/*``), values are
+    queue names. Returns an empty dict when unset/empty; logs a warning and
+    degrades to single-queue behavior on invalid entries rather than failing
+    the orchestrator.
+    """
+    if not routing:
+        return {}
+    valid: dict[str, str] = {}
+    for pattern, queue in routing.items():
+        pattern_clean = (pattern or "").strip().lower()
+        queue_clean = (queue or "").strip()
+        if not pattern_clean or not queue_clean:
+            _log.warning(
+                "Ignoring invalid queue-routing entry %r -> %r", pattern, queue
+            )
+            continue
+        if pattern_clean != "*/*" and (
+            pattern_clean.count("/") != 1
+            or (pattern_clean.endswith("/*") is False and "*" in pattern_clean)
+        ):
+            _log.warning(
+                "Ignoring queue-routing pattern %r (must be a mimetype, "
+                "'type/*' or '*/*')",
+                pattern,
+            )
+            continue
+        valid[pattern_clean] = queue_clean
+    return valid
+
+
+def _match_queue_routing(mimetype: str, routing: dict[str, str]) -> Optional[str]:
+    """Match a normalized mimetype against the routing map.
+
+    Exact match first, then ``type/*``, then ``*/*``; iteration follows the
+    map's insertion order and the first matching pattern wins.
+    """
+    for pattern, queue in routing.items():
+        if pattern == mimetype:
+            return queue
+    mime_type = mimetype.split("/", 1)[0]
+    for pattern, queue in routing.items():
+        if pattern == f"{mime_type}/*":
+            return queue
+    if "*/*" in routing:
+        return routing["*/*"]
+    return None
 
 
 class RQOrchestratorConfig(BaseModel):
     redis_url: str = "redis://localhost:6379/"
     queue_name: str = "convert"
+    # Optional per-mimetype queue routing: maps mimetype patterns to queue
+    # names, e.g. {"video/*": "gpu-queue", "image/*": "gpu-queue"}. Only the
+    # listed patterns divert from queue_name; everything else is enqueued to
+    # queue_name as before. Unset/empty/invalid -> single-queue behavior.
+    queue_routing_override: Optional[dict[str, str]] = None
     results_ttl: int = 3_600 * 4
     failure_ttl: int = 3_600 * 4
     job_timeout: int = 3_600 * 4  # RQ death penalty per job; -1 disables it
@@ -66,6 +145,15 @@ class RQOrchestratorConfig(BaseModel):
     presigned_config: PresignedConfig | None = None
     allowed_target_kinds: Optional[set[str]] = None
     allow_external_plugins: bool = False
+
+    @model_validator(mode="after")
+    def validate_redis_url(self) -> "RQOrchestratorConfig":
+        """Fail at startup on an unparsable URL instead of at first use."""
+        try:
+            parse_redis_url(self.redis_url)
+        except ValueError as exc:
+            raise ValueError(f"Invalid redis_url: {exc}") from exc
+        return self
 
     @model_validator(mode="after")
     def resolve_redis_gate_concurrency(self) -> "RQOrchestratorConfig":
@@ -96,6 +184,14 @@ _WATCHDOG_GRACE_PERIOD = (
 _RQ_JOB_GONE = _RQJobGone()
 _TASK_METADATA_PREFIX = "docling:tasks:"
 
+# Task-update subscription: re-subscribe backoff after the connection drops
+# (reset by a successful subscribe), poll window and PING interval on the
+# dedicated connection. The last two match the Ray orchestrator's subscriber.
+_PUBSUB_RETRY_MIN_DELAY = 1.0
+_PUBSUB_RETRY_MAX_DELAY = 30.0
+_PUBSUB_POLL_TIMEOUT = 15.0
+_PUBSUB_HEALTH_CHECK_INTERVAL = 15.0
+
 
 def _encode_document_stream(source: "DocumentStream") -> str:
     return base64.b64encode(source.stream.read()).decode()
@@ -103,16 +199,23 @@ def _encode_document_stream(source: "DocumentStream") -> str:
 
 class RQOrchestrator(BaseOrchestrator):
     @staticmethod
+    def _redis_connection_kwargs(
+        config: RQOrchestratorConfig,
+    ) -> dict[str, Any]:
+        """Default connection kwargs shared by all Redis clients of a config."""
+        return {
+            "max_connections": config.redis_max_connections,
+            "socket_timeout": config.redis_socket_timeout,
+            "socket_connect_timeout": config.redis_socket_connect_timeout,
+            "health_check_interval": config.redis_health_check_interval,
+        }
+
+    @staticmethod
     def make_rq_queue(config: RQOrchestratorConfig) -> tuple[redis.Redis, Queue]:
-        # Create connection pool with configurable size
-        pool = redis.ConnectionPool.from_url(
+        conn = create_sync_client(
             config.redis_url,
-            max_connections=config.redis_max_connections,
-            socket_timeout=config.redis_socket_timeout,
-            socket_connect_timeout=config.redis_socket_connect_timeout,
-            health_check_interval=config.redis_health_check_interval,
+            base_connection_kwargs=RQOrchestrator._redis_connection_kwargs(config),
         )
-        conn = redis.Redis(connection_pool=pool)
         rq_queue = Queue(
             config.queue_name,
             connection=conn,
@@ -121,9 +224,11 @@ class RQOrchestrator(BaseOrchestrator):
             failure_ttl=config.failure_ttl,
         )
         _log.info(
-            f"RQ Redis connection pool initialized with max_connections="
-            f"{config.redis_max_connections}, socket_timeout={config.redis_socket_timeout}, "
-            f"socket_connect_timeout={config.redis_socket_connect_timeout}"
+            f"RQ Redis connection initialized (url scheme: "
+            f"{config.redis_url.split('://')[0] if '://' in config.redis_url else 'unknown'}, "
+            f"max_connections={config.redis_max_connections}, "
+            f"socket_timeout={config.redis_socket_timeout}, "
+            f"socket_connect_timeout={config.redis_socket_connect_timeout})"
         )
         return conn, rq_queue
 
@@ -138,21 +243,41 @@ class RQOrchestrator(BaseOrchestrator):
         self._redis_gate = RedisCallerGate(self.config.redis_gate_concurrency)
         self._redis_conn, self._rq_queue = self.make_rq_queue(self.config)
 
-        # Create async connection pool with same configuration
-        self._async_redis_pool = async_redis.ConnectionPool.from_url(
-            self.config.redis_url,
-            max_connections=config.redis_max_connections,
-            socket_timeout=config.redis_socket_timeout,
-            socket_connect_timeout=config.redis_socket_connect_timeout,
-            health_check_interval=config.redis_health_check_interval,
+        # Queue routing: validate the override map and pre-build one Queue
+        # object per target (default + all routed names), sharing this
+        # orchestrator's connection and the same timeout/TTL settings.
+        self._queue_routing = _validate_queue_routing(
+            self.config.queue_routing_override
         )
-        self._async_redis_conn = async_redis.Redis(
-            connection_pool=self._async_redis_pool
+        self._rq_queues: dict[str, Queue] = {self.config.queue_name: self._rq_queue}
+        for routed_queue in self._queue_routing.values():
+            if routed_queue not in self._rq_queues:
+                self._rq_queues[routed_queue] = Queue(
+                    routed_queue,
+                    connection=self._redis_conn,
+                    default_timeout=config.job_timeout,
+                    result_ttl=config.results_ttl,
+                    failure_ttl=config.failure_ttl,
+                )
+        if self._queue_routing:
+            routing_desc = ", ".join(
+                f"{pattern} -> '{queue}'"
+                for pattern, queue in self._queue_routing.items()
+            )
+            _log.info(
+                f"RQ queue routing override active: {routing_desc}; "
+                f"default queue '{self.config.queue_name}'"
+            )
+
+        # Create async connection with same configuration
+        self._async_redis_conn = create_async_client(
+            self.config.redis_url,
+            base_connection_kwargs=RQOrchestrator._redis_connection_kwargs(config),
         )
         self._task_result_keys: dict[str, str] = {}
         self._rq_job_function = "docling_jobkit.orchestrators.rq.worker.docling_task"
         _log.info(
-            f"RQ async Redis connection pool initialized with max_connections="
+            f"RQ async Redis connection initialized with max_connections="
             f"{config.redis_max_connections}"
         )
 
@@ -173,6 +298,7 @@ class RQOrchestrator(BaseOrchestrator):
         metadata: dict[str, Any] | None = None,
         targets: list[TaskTarget] | None = None,
         target_document_version: str | None = None,
+        source_mimetypes: Optional[list[str]] = None,
     ) -> Task:
         resolved_targets = self._resolve_enqueue_targets(target, targets)
         self._validate_targets(resolved_targets)
@@ -219,8 +345,38 @@ class RQOrchestrator(BaseOrchestrator):
                 allow_external_plugins=self.config.allow_external_plugins,
             )
             task_data = dump_model_with_secrets(task, serialize_as_any=True)
+
+            # Queue routing: the first source that matches an override pattern
+            # sends the whole task to its queue (a task is one RQ job, so it
+            # cannot be split across queues); everything else goes to the
+            # default queue.
+            target_queue = self.config.queue_name
+            routed_from: Optional[str] = None
+            if self._queue_routing:
+                for idx, src in enumerate(rq_sources):
+                    mimetype = None
+                    if source_mimetypes and idx < len(source_mimetypes):
+                        mimetype = _normalize_mimetype(source_mimetypes[idx])
+                    if not mimetype:
+                        mimetype = _guess_mimetype_from_name(
+                            getattr(src, "filename", "") or ""
+                        )
+                    if not mimetype:
+                        continue
+                    matched = _match_queue_routing(mimetype, self._queue_routing)
+                    if matched is not None:
+                        target_queue = matched
+                        routed_from = mimetype
+                        break
+            enqueue_queue = self._rq_queues.get(target_queue, self._rq_queue)
+            _log.info(
+                f"Task {task_id} enqueued to queue '{target_queue}'"
+                + (f" (routed {routed_from})" if routed_from else "")
+                + f"; sources: {[getattr(s, 'filename', '?') for s in rq_sources]}"
+            )
+
             await asyncio.to_thread(
-                self._rq_queue.enqueue,
+                enqueue_queue.enqueue,
                 self._rq_job_function,
                 kwargs={"task_data": task_data},
                 job_id=task_id,
@@ -232,7 +388,12 @@ class RQOrchestrator(BaseOrchestrator):
             return task
 
     async def queue_size(self) -> int:
-        return self._rq_queue.count
+        # Aggregate across the default queue and every routed target so the
+        # reported depth covers all queues tasks may land in.
+        total = 0
+        for queue in self._rq_queues.values():
+            total += queue.count
+        return total
 
     async def _refresh_task_from_rq(self, task_id: str) -> None:
         task = await self.get_raw_task(task_id=task_id)
@@ -282,7 +443,7 @@ class RQOrchestrator(BaseOrchestrator):
         async with self._redis_gate.acquire(
             self.config.redis_gate_status_poll_wait_timeout
         ):
-            _log.info(f"Task {task_id} status check")
+            _log.debug(f"Task {task_id} status check")
 
             task_from_redis = await self._get_task_from_redis(task_id)
             if task_from_redis is not None and task_from_redis.is_completed():
@@ -547,82 +708,141 @@ class RQOrchestrator(BaseOrchestrator):
             except Exception as exc:
                 _log.error(f"Zombie reaper error: {exc}")
 
-    async def _listen_for_updates(self):
-        pubsub = self._async_redis_conn.pubsub()
+    def _build_pubsub_redis(self) -> async_redis.Redis:
+        """Build the dedicated client for the task-update subscription.
 
-        # Subscribe to a single channel
-        await pubsub.subscribe(self.config.sub_channel)
+        Unlike the command pool, this connection has no read socket_timeout: a
+        subscriber waits for the next published message, so an idle gap is
+        expected, not a failure. A dead connection is still detected through
+        the PING health check and TCP keepalive. Same approach as the Ray
+        orchestrator's subscriber (ray/redis_helper.py).
 
-        _log.debug("Listening for updates...")
+        Built through the shared client factory so Sentinel/TLS URLs
+        (``rediss+sentinel://``) work; the pubsub-specific kwargs apply to
+        both the sentinel and the master connections (sentinel connections
+        still get the finite default socket timeout from the factory).
+        """
+        return create_async_client(
+            self.config.redis_url,
+            base_connection_kwargs={
+                "socket_timeout": None,
+                "socket_connect_timeout": self.config.redis_socket_connect_timeout,
+                "socket_keepalive": True,
+                "health_check_interval": _PUBSUB_HEALTH_CHECK_INTERVAL,
+            },
+        )
 
-        # Listen for messages
+    async def _listen_for_updates(self) -> None:
+        """Apply task updates published by the workers, for the orchestrator's lifetime.
+
+        The subscription is re-established whenever the Redis connection drops.
+        Without that, a single Redis restart or network blip ended the listener
+        silently: workers kept publishing updates, but nobody was subscribed any
+        more and in-memory task status stopped moving until the process was
+        restarted. Only cancellation ends the listener.
+
+        Updates published while the subscription is down are not replayed; a
+        status poll still rebuilds such a task from its RQ job.
+        """
+        client: Optional[async_redis.Redis] = None
+        delay = _PUBSUB_RETRY_MIN_DELAY
         try:
-            async for message in pubsub.listen():
-                if message["type"] == "message":
-                    data = _TaskUpdate.model_validate_json(message["data"])
-                    try:
-                        task = await self.get_raw_task(task_id=data.task_id)
-                        if task.is_completed():
-                            # A status poll may have rebuilt this task from the
-                            # RQ job before this update arrived; that rebuild
-                            # carries no error_message. Keep the worker's
-                            # reason instead of dropping it.
-                            if (
-                                data.task_status == TaskStatus.FAILURE
-                                and task.task_status == TaskStatus.FAILURE
-                                and task.error_message is None
-                                and data.error_message is not None
-                            ):
-                                task.error_message = data.error_message
-                                await self._on_task_status_changed(task)
-                            else:
-                                _log.debug(
-                                    "Task already completed. No update will be done."
-                                )
+            while True:
+                pubsub = None
+                try:
+                    if client is None:
+                        client = self._build_pubsub_redis()
+                    pubsub = client.pubsub()
+                    await pubsub.subscribe(self.config.sub_channel)
+                    _log.debug("Listening for updates...")
+                    delay = _PUBSUB_RETRY_MIN_DELAY
+                    while True:
+                        message = await pubsub.get_message(
+                            ignore_subscribe_messages=True,
+                            timeout=_PUBSUB_POLL_TIMEOUT,
+                        )
+                        if message is None or message["type"] != "message":
                             continue
+                        try:
+                            await self._apply_update(message)
+                        except Exception:
+                            _log.exception("Failed to apply a task update, skipping it")
+                except (
+                    redis.exceptions.ConnectionError,
+                    redis.exceptions.TimeoutError,
+                ) as exc:
+                    _log.warning(
+                        f"Pub/sub connection lost ({exc}), resubscribing in {delay:.0f}s"
+                    )
+                    # Drop the possibly broken client; the next round builds a new one.
+                    if client is not None:
+                        try:
+                            await client.aclose()
+                        except Exception:
+                            pass
+                        client = None
+                finally:
+                    if pubsub is not None:
+                        try:
+                            await pubsub.aclose()
+                        except Exception:
+                            pass
 
-                        # Update the status
-                        task.set_status(data.task_status)
-                        # Store error message on failure
-                        if (
-                            data.task_status == TaskStatus.FAILURE
-                            and data.error_message is not None
-                        ):
-                            task.error_message = data.error_message
-                        # Update the results lookup
-                        if (
-                            data.task_status == TaskStatus.SUCCESS
-                            and data.result_key is not None
-                        ):
-                            self._task_result_keys[data.task_id] = data.result_key
-
-                        await self._on_task_status_changed(task)
-
-                        if self.notifier:
-                            try:
-                                await self.notifier.notify_task_subscribers(
-                                    task.task_id
-                                )
-                                await self.notifier.notify_queue_positions()
-                            except Exception as e:
-                                _log.error(
-                                    f"Notifier error for task {data.task_id}: {e}"
-                                )
-
-                    except TaskNotFoundError:
-                        _log.warning(f"Task {data.task_id} not found.")
-        except (
-            asyncio.CancelledError,
-            redis.exceptions.ConnectionError,
-            redis.exceptions.TimeoutError,
-        ):
+                await asyncio.sleep(delay)
+                delay = min(delay * 2, _PUBSUB_RETRY_MAX_DELAY)
+        except asyncio.CancelledError:
             _log.debug("Pub/sub listener stopped (shutdown).")
         finally:
-            try:
-                await pubsub.unsubscribe(self.config.sub_channel)
-                await pubsub.aclose()
-            except Exception:
-                pass
+            if client is not None:
+                try:
+                    await client.aclose()
+                except Exception:
+                    pass
+
+    async def _apply_update(self, message: dict) -> None:
+        data = _TaskUpdate.model_validate_json(message["data"])
+        try:
+            task = await self.get_raw_task(task_id=data.task_id)
+            if task.is_completed():
+                # A status poll may have rebuilt this task from the
+                # RQ job before this update arrived; that rebuild
+                # carries no error_message. Keep the worker's
+                # reason instead of dropping it.
+                if (
+                    data.task_status == TaskStatus.FAILURE
+                    and task.task_status == TaskStatus.FAILURE
+                    and task.error_message is None
+                    and data.error_message is not None
+                ):
+                    task.error_message = data.error_message
+                    await self._on_task_status_changed(task)
+                else:
+                    _log.debug("Task already completed. No update will be done.")
+                return
+
+            # Update the status
+            task.set_status(data.task_status)
+            # Store error message on failure
+            if (
+                data.task_status == TaskStatus.FAILURE
+                and data.error_message is not None
+            ):
+                task.error_message = data.error_message
+            # Update the results lookup
+            if data.task_status == TaskStatus.SUCCESS and data.result_key is not None:
+                self._task_result_keys[data.task_id] = data.result_key
+
+            await self._on_task_status_changed(task)
+
+            if self.notifier:
+                try:
+                    await self.notifier.notify_task_subscribers(task.task_id)
+                    await self.notifier.notify_queue_positions()
+                except Exception as e:
+                    _log.error(f"Notifier error for task {data.task_id}: {e}")
+
+        except TaskNotFoundError:
+            _log.warning(f"Task {data.task_id} not found.")
 
     async def _watchdog_task(self) -> None:
         """Detect orphaned STARTED tasks whose worker heartbeat key has expired.
@@ -837,14 +1057,18 @@ class RQOrchestrator(BaseOrchestrator):
         )
 
     async def close(self):
-        """Close Redis connection pools and release resources."""
+        """Close Redis connections and release resources."""
         try:
-            # Close async connection pool
+            # Close async client; sentinel clients own their pool, while
+            # directly created clients only close their explicit pool here.
             await self._async_redis_conn.aclose()
-            await self._async_redis_pool.aclose()
-            _log.info("Async Redis connection pool closed")
+            if not getattr(self._async_redis_conn, "auto_close_connection_pool", True):
+                pool = getattr(self._async_redis_conn, "connection_pool", None)
+                if pool is not None:
+                    await pool.aclose()
+            _log.info("Async Redis connection closed")
         except Exception as e:
-            _log.error(f"Error closing async Redis connection pool: {e}")
+            _log.error(f"Error closing async Redis connection: {e}")
 
         try:
             # Close sync connection pool

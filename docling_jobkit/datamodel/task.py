@@ -1,4 +1,5 @@
 import datetime
+import logging
 import warnings
 from collections.abc import Mapping
 from functools import partial
@@ -28,6 +29,8 @@ from docling_jobkit.datamodel.chunking import (
 )
 from docling_jobkit.datamodel.convert import normalize_page_range
 from docling_jobkit.datamodel.task_meta import TaskStatus
+
+_log = logging.getLogger(__name__)
 
 
 def _resolve_source(value: Any, info: ValidationInfo) -> Any:
@@ -168,6 +171,7 @@ class Task(BaseModel):
         return self
 
     def set_status(self, status: TaskStatus):
+        previous = self.task_status
         now = datetime.datetime.now(datetime.timezone.utc)
         if status == TaskStatus.STARTED and self.started_at is None:
             self.started_at = now
@@ -179,6 +183,8 @@ class Task(BaseModel):
 
         self.last_update_at = now
         self.task_status = status
+        if previous != status:
+            _log.info(f"Task {self.task_id} status {previous.value} → {status.value}")
 
     def is_completed(self) -> bool:
         if self.task_status in [TaskStatus.SUCCESS, TaskStatus.FAILURE]:
