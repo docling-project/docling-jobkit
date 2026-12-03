@@ -6,7 +6,6 @@ from io import BytesIO
 from pathlib import PurePath
 from urllib.parse import urlparse
 
-import requests
 from pydantic import BaseModel, ConfigDict, Field
 
 from docling.backend.pypdfium2_backend import PyPdfiumDocumentBackend
@@ -102,9 +101,11 @@ async def fetch_http_source_bytes_async(
         raise error_cls(
             f"Source '{filename}' exceeds max_file_size={limit} bytes"
         ) from exc
-    except (ValueError, requests.RequestException) as exc:
+    except (ValueError, OSError) as exc:
         # A refused address (ValueError), an unreachable host, a
         # connection/timeout failure, or an error status (404/403/5xx).
+        # requests' exceptions all derive from OSError; catching that keeps
+        # jobkit core free of a direct requests import.
         # Translate to a typed source error so the caller records a
         # document-level FAILURE instead of a generic internal task error.
         raise SourceFetchError(
