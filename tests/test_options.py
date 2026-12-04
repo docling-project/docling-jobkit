@@ -11,6 +11,7 @@ from docling.backend.docling_parse_backend import (
 )
 from docling.backend.pypdfium2_backend import PyPdfiumDocumentBackend
 from docling.datamodel import vlm_model_specs
+from docling.datamodel.backend_options import ThreadedDoclingParseBackendOptions
 from docling.datamodel.base_models import DocumentStream, InputFormat
 from docling.datamodel.pipeline_options import (
     PdfBackend,
@@ -169,6 +170,67 @@ def test_threaded_request_reaches_conversion():
     assert len(results) == 1
     assert results[0].status == ConversionStatus.SUCCESS
     assert results[0].document is not None
+
+
+def test_pdf_parser_limits_reach_the_threaded_backend():
+    m = DoclingConverterManager(
+        config=DoclingConverterManagerConfig(
+            pdf_parser_max_concurrent_results=2, pdf_parser_threads=3
+        )
+    )
+
+    for pipeline in (ProcessingPipeline.STANDARD, ProcessingPipeline.VLM):
+        opts = ConvertDocumentsOptions(pipeline=pipeline)
+        backend_options = m.get_pdf_pipeline_opts(opts).backend_options
+        assert isinstance(backend_options, ThreadedDoclingParseBackendOptions)
+        assert backend_options.max_concurrent_results == 2
+        assert backend_options.parser_threads == 3
+
+        opts = ConvertDocumentsOptions(
+            pipeline=pipeline, pdf_backend=PdfBackend.PYPDFIUM2
+        )
+        assert m.get_pdf_pipeline_opts(opts).backend_options is None
+
+
+def test_pdf_parser_limits_change_the_cache_key_only_when_set():
+    opts = ConvertDocumentsOptions()
+    unset = DoclingConverterManager(config=DoclingConverterManagerConfig())
+    limited = DoclingConverterManager(
+        config=DoclingConverterManagerConfig(pdf_parser_max_concurrent_results=1)
+    )
+
+    assert unset.get_pdf_pipeline_opts(opts).backend_options is None
+    assert _hash_pdf_format_option(
+        unset.get_pdf_pipeline_opts(opts)
+    ) != _hash_pdf_format_option(limited.get_pdf_pipeline_opts(opts))
+
+
+def test_pdf_parser_limits_reach_the_parser_in_a_conversion(monkeypatch):
+    from docling.backend import docling_parse_backend
+    from docling.datamodel.base_models import ConversionStatus
+
+    parser_cls = docling_parse_backend.DoclingThreadedPdfParser
+    seen = []
+
+    def recording_parser(parser_config, **kwargs):
+        seen.append((parser_config.max_concurrent_results, parser_config.threads))
+        return parser_cls(parser_config=parser_config, **kwargs)
+
+    monkeypatch.setattr(
+        docling_parse_backend, "DoclingThreadedPdfParser", recording_parser
+    )
+    m = DoclingConverterManager(
+        config=DoclingConverterManagerConfig(
+            pdf_parser_max_concurrent_results=1, pdf_parser_threads=1
+        )
+    )
+    doc = Path(__file__).parent / "2206.01062v1-pg4.pdf"
+
+    results = list(m.convert_documents([doc], ConvertDocumentsOptions()))
+
+    assert len(results) == 1
+    assert results[0].status == ConversionStatus.SUCCESS
+    assert seen and set(seen) == {(1, 1)}
 
 
 def test_options_cache_key():
