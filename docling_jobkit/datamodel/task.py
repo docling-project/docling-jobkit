@@ -122,6 +122,12 @@ class Task(BaseModel):
     target_document_version: Optional[
         Annotated[str, StringConstraints(pattern=r"^\d{1,9}\.\d{1,9}\.\d{1,9}$")]
     ] = None
+    # Extraction result schema version that the client accepts. Result files
+    # written to targets are projected down to it; the in-body result is
+    # projected by the API layer. None = the version of this service.
+    target_extraction_version: Optional[
+        Annotated[str, StringConstraints(pattern=r"^\d{1,9}\.\d{1,9}\.\d{1,9}$")]
+    ] = None
     error_message: Optional[str] = None
     failure: Optional[PublicFailureInfo] = None
     created_at: datetime.datetime = Field(

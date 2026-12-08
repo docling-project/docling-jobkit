@@ -925,6 +925,11 @@ class DoclingProcessorConverterDeployment:
             )
             if isinstance(ext_results, ConverterFailureResult):
                 return ext_results
+            extraction_model_name = (
+                self._get_extraction_manager()
+                .resolve_extraction_model(extract_options)
+                .model_spec.name
+            )
             try:
                 task_result, processed_docs = await asyncio.to_thread(
                     lambda: process_extraction_results(
@@ -938,6 +943,7 @@ class DoclingProcessorConverterDeployment:
                             self.converter_manager_config.allow_external_plugins
                         ),
                         start_time=request_start,
+                        model_name=extraction_model_name,
                     )
                 )
                 result = ConverterTaskResult(

@@ -77,6 +77,7 @@ class LocalOrchestrator(BaseOrchestrator):
         extract_options: ExtractDocumentsOptions | None = None,
         extract_spec: ExtractionSpec | None = None,
         target_document_version: str | None = None,
+        target_extraction_version: str | None = None,
     ) -> Task:
         if options is not None and convert_options is None:
             convert_options = options
@@ -103,6 +104,7 @@ class LocalOrchestrator(BaseOrchestrator):
                 "targets": resolved_targets,
                 "callbacks": callbacks or [],
                 "target_document_version": target_document_version,
+                "target_extraction_version": target_extraction_version,
             },
             allow_external_plugins=self.cm.config.allow_external_plugins,
         )

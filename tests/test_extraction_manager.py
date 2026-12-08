@@ -4,6 +4,7 @@ Offline: exercises the operator-gating resolution (the access-control boundary)
 and the result-envelope assembly without running any VLM inference.
 """
 
+import json
 from io import BytesIO
 from pathlib import PurePath
 from types import SimpleNamespace
@@ -26,6 +27,7 @@ from docling.datamodel.extraction import (
     VlmInferenceMetadata,
 )
 from docling.datamodel.extraction_options import ChannelSelection, ExtractionVlmOptions
+from docling.datamodel.service import extraction_compat
 from docling.datamodel.service.callbacks import CallbackSpec, ProgressKind
 from docling.datamodel.service.options import ExtractDocumentsOptions
 from docling.datamodel.service.requests import S3SourceRequest
@@ -480,6 +482,146 @@ def test_in_body_result_envelope_counts_and_round_trips():
     assert task_again.extract_spec == task.extract_spec
 
 
+def test_document_callback_reports_extraction_model_usage():
+    """The callback counts the model predictions, not the result items."""
+    results = [
+        _facade_result(
+            "doc.pdf",
+            ConversionStatus.PARTIAL_SUCCESS,
+            [
+                ExtractionItem(
+                    scope=PageScope(page_no=1),
+                    extracted_data={"amount": 1},
+                    validation_status="passed",
+                    inference_metadata=VlmInferenceMetadata(
+                        input_tokens=100, output_tokens=10
+                    ),
+                ),
+                # The model answered, but the answer is not valid.
+                ExtractionItem(
+                    scope=PageScope(page_no=2),
+                    raw_text="bad",
+                    errors=[_item_error("invalid JSON")],
+                    validation_status="not_run",
+                    inference_metadata=VlmInferenceMetadata(input_tokens=120),
+                ),
+                # The page failed before the model call: not a prediction.
+                ExtractionItem(
+                    scope=PageScope(page_no=3),
+                    errors=[_item_error("page render failed")],
+                ),
+            ],
+        ),
+        # No item reports tokens, and one document has no prediction at all.
+        _facade_result(
+            "local.pdf",
+            ConversionStatus.SUCCESS,
+            [
+                ExtractionItem(
+                    scope=DocumentScope(),
+                    extracted_data={"amount": 2},
+                    inference_metadata=VlmInferenceMetadata(),
+                )
+            ],
+        ),
+        _facade_result("broken.png", ConversionStatus.FAILURE, []),
+    ]
+    task = Task(
+        task_id="t1",
+        task_type=TaskType.EXTRACT,
+        sources=[],
+        target=InBodyTarget(),
+        callbacks=[CallbackSpec(url="https://example.com/callback")],
+        extract_spec=_target(),
+        extract_options=ExtractDocumentsOptions(),
+    )
+    identities = [
+        SourceIdentity(
+            i, f"https://example.com/{r.input.file.name}", hash_path_component(str(i))
+        )
+        for i, r in enumerate(results)
+    ]
+    callback_invoker = MagicMock()
+
+    process_extraction_results(
+        task,
+        results,
+        identities,
+        callback_invoker=callback_invoker,
+        model_name="NuExtract-2.0-2B",
+    )
+
+    usage = [
+        call.kwargs["progress"].document.model_dump(mode="json")["model_usage"]
+        for call in callback_invoker.invoke_callbacks_async.call_args_list
+        if call.kwargs["progress"].kind == ProgressKind.DOCUMENT_COMPLETED
+    ]
+    assert usage == [
+        [
+            {
+                "step": "extraction",
+                "model": "NuExtract-2.0-2B",
+                "num_predictions": 2,
+                "num_failed_predictions": 1,
+                "input_tokens": 220,
+                "output_tokens": 10,
+            }
+        ],
+        [
+            {
+                "step": "extraction",
+                "model": "NuExtract-2.0-2B",
+                "num_predictions": 1,
+                "num_failed_predictions": 0,
+                "input_tokens": None,
+                "output_tokens": None,
+            }
+        ],
+        [
+            {
+                "step": "extraction",
+                "model": "NuExtract-2.0-2B",
+                "num_predictions": 0,
+                "num_failed_predictions": 0,
+                "input_tokens": None,
+                "output_tokens": None,
+            }
+        ],
+    ]
+
+
+def test_result_file_is_written_in_the_version_the_client_accepts(monkeypatch):
+    """A stored result file must be parseable by the client that asked for it."""
+    monkeypatch.setattr(
+        extraction_compat,
+        "_PROJECTORS",
+        {(1, 0): lambda doc: {k: v for k, v in doc.items() if k != "source_uri"}},
+    )
+    item = ExtractionDocumentResult(
+        version="1.1.0",
+        source_index=0,
+        source_uri="s3://in/a.pdf",
+        filename="a.pdf",
+        status=ConversionStatus.SUCCESS,
+    )
+
+    def written(target_extraction_version):
+        task = Task(
+            task_id="t1",
+            task_type=TaskType.EXTRACT,
+            sources=[],
+            target=InBodyTarget(),
+            target_extraction_version=target_extraction_version,
+        )
+        return json.loads(extraction_results._result_file_json(item, task))
+
+    assert written(None)["version"] == "1.1.0"
+    assert written(None)["source_uri"] == "s3://in/a.pdf"
+    older = written("1.0.0")
+    assert older["version"] == "1.0.0"
+    assert "source_uri" not in older
+
+
 def test_empty_extraction_is_an_error():
     task = Task(
         task_id="t1",
@@ -754,6 +896,10 @@ async def test_ray_extraction_emits_full_nonterminal_callback_sequence(
             del kwargs
             return [_facade_result("doc.pdf", ConversionStatus.SUCCESS, [])]
 
+        def resolve_extraction_model(self, options):
+            del options
+            return SimpleNamespace(model_spec=SimpleNamespace(name="operator-model"))
+
     monkeypatch.setattr(
         serve_deployment.serve,
         "get_replica_context",
@@ -797,3 +943,5 @@ async def test_ray_extraction_emits_full_nonterminal_callback_sequence(
         ProgressKind.DOCUMENT_COMPLETED,
         ProgressKind.UPDATE_PROCESSED,
     ]
+    # The usage entry names the model that the operator configuration resolves.
+    assert recorded[1].document.model_usage[0].model == "operator-model"

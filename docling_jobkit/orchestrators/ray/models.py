@@ -180,6 +180,10 @@ class RedisTaskMetadata(BaseModel):
     target_document_version: Optional[str] = Field(
         default=None, description="DoclingDocument version requested by the client"
     )
+    target_extraction_version: Optional[str] = Field(
+        default=None,
+        description="Extraction result version that the client accepts",
+    )
 
     @classmethod
     def _parse_optional_datetime(
@@ -227,6 +231,7 @@ class RedisTaskMetadata(BaseModel):
             finished_at=cls._parse_optional_datetime(redis_mapping.get("finished_at")),
             retry_count=int(redis_mapping.get("retry_count", "0")),
             target_document_version=redis_mapping.get("target_document_version"),
+            target_extraction_version=redis_mapping.get("target_extraction_version"),
         )
 
     def to_task(self) -> Task:
@@ -237,6 +242,7 @@ class RedisTaskMetadata(BaseModel):
             sources=[],
             metadata={"tenant_id": self.tenant_id},
             target_document_version=self.target_document_version,
+            target_extraction_version=self.target_extraction_version,
             error_message=self.error_message,
             failure=self.failure,
             created_at=self.created_at,

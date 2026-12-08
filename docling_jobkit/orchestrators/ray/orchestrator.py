@@ -647,6 +647,7 @@ class RayOrchestrator(BaseOrchestrator):
         extract_options: ExtractDocumentsOptions | None = None,
         extract_spec: ExtractionSpec | None = None,
         target_document_version: str | None = None,
+        target_extraction_version: str | None = None,
     ) -> Task:
         """Enqueue a task for processing.
 
@@ -662,6 +663,7 @@ class RayOrchestrator(BaseOrchestrator):
             callbacks: List of callback specifications
             metadata: Optional metadata dict (e.g., {"tenant_id": "tenant123"})
             target_document_version: DoclingDocument version to project JSON output to
+            target_extraction_version: Extraction result version that the client accepts
 
         Returns:
             Created task
@@ -725,6 +727,7 @@ class RayOrchestrator(BaseOrchestrator):
                     "callbacks": callbacks or [],
                     "metadata": metadata or {},
                     "target_document_version": target_document_version,
+                    "target_extraction_version": target_extraction_version,
                 },
                 allow_external_plugins=allow_external_plugins,
             )
@@ -769,6 +772,7 @@ class RayOrchestrator(BaseOrchestrator):
                 task_size=len(sources),
                 status=TaskStatus.PENDING,
                 target_document_version=task.target_document_version,
+                target_extraction_version=task.target_extraction_version,
             )
             await self.redis_manager.enqueue_task(tenant_id, task)
             await self.init_task_tracking(task)

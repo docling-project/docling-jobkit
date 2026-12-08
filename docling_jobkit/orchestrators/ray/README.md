@@ -139,14 +139,11 @@ from docling_jobkit.convert.manager import DoclingConverterManager
 config = RayOrchestratorConfig(
     # Redis connection
     redis_url="redis://localhost:6379/",
-    
     # Fair scheduling
     dispatcher_interval=2.0,  # Check for new tasks every 2 seconds
-    
     # Resource limits
     max_concurrent_tasks=5,  # Max 5 tasks per user simultaneously
-    max_queued_tasks=None,   # Unlimited queue (default)
-    
+    max_queued_tasks=None,  # Unlimited queue (default)
     # Ray configuration
     ray_address=None,  # None = local, or "ray://cluster:10001"
     ray_namespace="docling",
@@ -220,31 +217,31 @@ import asyncio
 from docling_jobkit.datamodel.http_inputs import FileSource
 from docling.datamodel.service.targets import InBodyTarget
 
+
 async def main():
     # Start processing queue
     queue_task = asyncio.create_task(orchestrator.process_queue())
-    
+
     # Enqueue a task
-    sources = [
-        FileSource(filename="document.pdf", content=pdf_bytes)
-    ]
-    
+    sources = [FileSource(filename="document.pdf", content=pdf_bytes)]
+
     task = await orchestrator.enqueue(
         sources=sources,
         target=InBodyTarget(),
     )
-    
+
     print(f"Task {task.task_id} enqueued")
-    
+
     # Wait for completion
     while not task.is_completed():
         await asyncio.sleep(1)
         task = await orchestrator.task_status(task.task_id)
-    
+
     # Get result
     result = await orchestrator.task_result(task.task_id)
     print(f"Converted {result.num_converted} documents")
     print(f"Succeeded: {result.num_succeeded}, Failed: {result.num_failed}")
+
 
 asyncio.run(main())
 ```
@@ -355,11 +352,9 @@ config = RayOrchestratorConfig(
     # Enable mTLS
     enable_mtls=True,
     ray_cluster_name="my-ray-cluster",  # Required when enable_mtls=True
-    
     # Ray cluster connection
     ray_address="ray://my-cluster-head:10001",
     ray_namespace="docling-namespace",
-    
     # Redis configuration
     redis_url="redis://redis-service:6379/",
 )
@@ -407,35 +402,34 @@ from docling_jobkit.orchestrators.ray import (
 )
 from docling_jobkit.convert.manager import DoclingConverterManager
 
+
 async def main():
     # Configure with mTLS for production Ray cluster
     config = RayOrchestratorConfig(
         # mTLS configuration
         enable_mtls=True,
         ray_cluster_name="docling-ray-cluster",
-        
         # Ray cluster (deployed via CodeFlare operator)
         ray_address="ray://docling-ray-cluster-head-svc:10001",
         ray_namespace="docling-prod",
-        
         # Redis (managed service or deployed)
         redis_url="redis://redis-ha-service:6379/",
-        
         # Resource limits
         max_concurrent_tasks=10,
         max_queued_tasks=100,
     )
-    
+
     # Create orchestrator
     cm = DoclingConverterManager()
     orchestrator = RayOrchestrator(config=config, converter_manager=cm)
-    
+
     # Verify connection
     await orchestrator.check_connection()
     print("Connected to Ray cluster with mTLS")
-    
+
     # Start processing
     await orchestrator.process_queue()
+
 
 asyncio.run(main())
 ```
@@ -456,7 +450,6 @@ config = RayOrchestratorConfig(
 
 #### Missing codeflare-sdk
 ```python
-
 #### Missing Secret Name Error
 ```
 RuntimeError: Failed to generate mTLS certificates: Missing the required parameter `name` when calling `read_namespaced_secret`
@@ -600,7 +593,7 @@ For local development without mTLS:
 ```python
 config = RayOrchestratorConfig(
     enable_mtls=False,  # Default
-    ray_address=None,   # Start local Ray
+    ray_address=None,  # Start local Ray
 )
 ```
 

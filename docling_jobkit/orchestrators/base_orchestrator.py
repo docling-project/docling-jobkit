@@ -119,6 +119,7 @@ class BaseOrchestrator(ABC):
         extract_options: ExtractDocumentsOptions | None = None,
         extract_spec: ExtractionSpec | None = None,
         target_document_version: str | None = None,
+        target_extraction_version: str | None = None,
     ) -> Task:
         pass
 

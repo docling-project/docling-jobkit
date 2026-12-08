@@ -1,5 +1,6 @@
 """Result construction for extraction tasks."""
 
+import json
 import logging
 import tempfile
 import time
@@ -13,7 +14,12 @@ from docling.datamodel.extraction import (
     ExtractionItem,
     PageScope,
 )
-from docling.datamodel.service.callbacks import ProcessedDocsItem
+from docling.datamodel.service.callbacks import (
+    ModelUsageItem,
+    ModelUsageStep,
+    ProcessedDocsItem,
+)
+from docling.datamodel.service.extraction_compat import project_extraction_document
 from docling.datamodel.service.responses import (
     DoclingTaskResult,
     DocumentArtifactItem,
@@ -89,6 +95,42 @@ def to_result_item(
     )
 
 
+def _sum_reported(counts: list[int | None]) -> int | None:
+    """Sum the counts that are reported. None when no count is reported."""
+    reported = [count for count in counts if count is not None]
+    return sum(reported) if reported else None
+
+
+def extraction_model_usage(
+    result: DocumentExtractionResult, model_name: str | None
+) -> list[ModelUsageItem]:
+    """Usage of the extraction model for one document.
+
+    An item has ``inference_metadata`` only when a model prediction ran for it.
+    An item that failed before the model call is thus not a prediction.
+    """
+    predictions = [item for item in result.items if item.inference_metadata is not None]
+    metadata = [item.inference_metadata for item in predictions]
+    return [
+        ModelUsageItem(
+            step=ModelUsageStep.EXTRACTION,
+            model=model_name,
+            num_predictions=len(predictions),
+            num_failed_predictions=sum(_item_failed(item) for item in predictions),
+            input_tokens=_sum_reported([m.input_tokens for m in metadata if m]),
+            output_tokens=_sum_reported([m.output_tokens for m in metadata if m]),
+        )
+    ]
+
+
+def _result_file_json(item: ExtractionDocumentResult, task: Task) -> str:
+    """Serialize one result document in the version that the client accepts."""
+    document = project_extraction_document(
+        item.model_dump(mode="json"), task.target_extraction_version
+    )
+    return json.dumps(document, indent=2)
+
+
 def _callback_document(
     result: DocumentExtractionResult, source: SourceIdentity
 ) -> ExportableDocument:
@@ -125,6 +167,7 @@ def process_extraction_results(
     debug_error_details: bool = False,
     allow_external_plugins: bool = False,
     start_time: float | None = None,
+    model_name: str | None = None,
 ) -> tuple[DoclingTaskResult, list[ProcessedDocsItem]]:
     """Build one result and emit authoritative per-document callbacks."""
     start_time = start_time if start_time is not None else time.monotonic()
@@ -196,7 +239,7 @@ def process_extraction_results(
                     if target_mode == "presigned":
                         json_path = tmp_dir / f"{index:06d}.json"
                         json_path.write_text(
-                            item.model_dump_json(indent=2), encoding="utf-8"
+                            _result_file_json(item, task), encoding="utf-8"
                         )
                         processor.upload_artifact_file(
                             source=source,
@@ -207,7 +250,7 @@ def process_extraction_results(
                         )
                     else:
                         processor.upload_object(
-                            obj=item.model_dump_json(indent=2).encode("utf-8"),
+                            obj=_result_file_json(item, task).encode("utf-8"),
                             target_filename=build_task_scoped_key(
                                 key_prefix="",
                                 date_partition_format="",
@@ -265,6 +308,7 @@ def process_extraction_results(
                 total_docs=len(results),
                 callback_mode=CallbackMode.FULL,
                 debug_error_details=debug_error_details,
+                model_usage=extraction_model_usage(result, model_name),
             )
 
     num_succeeded = sum(i.status == ConversionStatus.SUCCESS for i in items)
