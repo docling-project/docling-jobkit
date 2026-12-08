@@ -2112,8 +2112,8 @@ wheels = [
 
 [[package]]
 name = "docling-slim"
-version = "2.156.0"
-source = { git = "https://github.com/docling-project/docling.git?branch=cau%2Fextraction-api-service-models#caa186d0ba325e4d8c90ca84e9d2c7aa45dfc4cf" }
+version = "2.157.0"
+source = { git = "https://github.com/docling-project/docling.git?branch=cau%2Fextraction-api-service-models#df286d11cf5a2b230db6d98c8de487582a949726" }
 dependencies = [
     { name = "certifi" },
     { name = "docling-core" },
