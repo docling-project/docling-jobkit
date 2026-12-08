@@ -12,18 +12,12 @@ from docling.datamodel.pipeline_options import (
     CodeFormulaVlmOptions,
     PictureDescriptionVlmEngineOptions,
 )
-from docling.datamodel.pipeline_options_asr_model import (
-    ApiAsrOptions,
-    InlineAsrNativeWhisperOptions,
-    InlineAsrOptions,
-    InlineAsrTransformersOptions,
-)
+from docling.datamodel.pipeline_options_asr_model import InlineAsrOptions
 from docling.pipeline.vlm_pipeline import VlmPipeline
 
 from docling_jobkit.convert.manager import (
     DoclingConverterManager,
     DoclingConverterManagerConfig,
-    InlineAsrMlxAudioOptions,
 )
 from docling_jobkit.datamodel.convert import ConvertDocumentsOptions
 
@@ -313,7 +307,6 @@ class TestCustomConfigValidation:
             ),
             ("ocr", "allow_custom_ocr_config"),
             ("chart_extraction", "allow_custom_chart_extraction_config"),
-            ("asr", "allow_custom_asr_config"),
         ],
     )
     def test_stage_custom_config_not_allowed(self, config_type, config_field):
@@ -335,7 +328,6 @@ class TestCustomConfigValidation:
             ),
             ("ocr", "allow_custom_ocr_config"),
             ("chart_extraction", "allow_custom_chart_extraction_config"),
-            ("asr", "allow_custom_asr_config"),
         ],
     )
     def test_stage_custom_config_allowed(self, config_type, config_field):
@@ -1056,22 +1048,6 @@ class TestChartExtraction:
         )
 
 
-def _raw_api_asr_options() -> dict:
-    return {
-        "kind": "api_model_options",
-        "url": "http://localhost:8000/v1/audio/transcriptions",
-        "model": "whisper-large-v3-turbo",
-    }
-
-
-_HAS_ASR_REQUEST_FIELDS = "asr_preset" in ConvertDocumentsOptions.model_fields
-_HAS_ASR_REGISTRY = hasattr(InlineAsrOptions, "from_preset")
-requires_asr_request_fields = pytest.mark.skipif(
-    not (_HAS_ASR_REQUEST_FIELDS and _HAS_ASR_REGISTRY),
-    reason="needs a Docling release with the ASR preset registry and request fields",
-)
-
-
 def _audio_asr_options(manager: DoclingConverterManager, request) -> object:
     converter = manager.get_converter(manager.get_converter_options(request))
     return converter.format_to_options[InputFormat.AUDIO].pipeline_options.asr_options
@@ -1088,145 +1064,65 @@ class TestAsrPresets:
         assert manager._default_asr_options == AsrPipelineOptions().asr_options
         assert manager._parse_asr_options(ConvertDocumentsOptions()) is None
 
-    def test_custom_inline_preset(self):
-        """A raw inline preset is validated into its InlineAsrOptions subclass."""
-        config = DoclingConverterManagerConfig(
-            custom_asr_presets={
-                "whisper_turbo": {
-                    "kind": "inline_model_options",
-                    "inference_framework": "whisper",
-                    "repo_id": "turbo",
-                }
-            },
+    def test_registry_has_the_docling_presets(self):
+        manager = DoclingConverterManager(DoclingConverterManagerConfig())
+
+        assert set(manager.asr_preset_registry) == {
+            "default",
+            *InlineAsrOptions.list_preset_ids(),
+        }
+
+    def test_default_preset_names_a_docling_preset(self):
+        manager = DoclingConverterManager(
+            DoclingConverterManagerConfig(default_asr_preset="whisper_turbo")
         )
-        manager = DoclingConverterManager(config)
 
-        options = manager._resolve_asr_preset("whisper_turbo")
-
-        assert isinstance(options, InlineAsrNativeWhisperOptions)
-        assert options.repo_id == "turbo"
-        assert manager._default_asr_options == AsrPipelineOptions().asr_options
-
-    @pytest.mark.skipif(
-        InlineAsrMlxAudioOptions is None, reason="needs mlx-audio ASR options"
-    )
-    def test_custom_mlx_audio_preset(self):
-        config = DoclingConverterManagerConfig(
-            custom_asr_presets={
-                "parakeet_mlx": {
-                    "kind": "inline_model_options",
-                    "inference_framework": "mlx_audio",
-                    "repo_id": "mlx-community/parakeet-ctc-1.1b",
-                }
-            },
+        assert manager._default_asr_options == InlineAsrOptions.from_preset(
+            "whisper_turbo", device=manager._asr_device
         )
-        manager = DoclingConverterManager(config)
-
-        options = manager._resolve_asr_preset("parakeet_mlx")
-
-        assert isinstance(options, InlineAsrMlxAudioOptions)
-
-    def test_custom_remote_preset_as_default(self):
-        """When default_asr_preset is a custom preset, "default" resolves to it."""
-        config = DoclingConverterManagerConfig(
-            default_asr_preset="remote_whisper",
-            custom_asr_presets={"remote_whisper": _raw_api_asr_options()},
-        )
-        manager = DoclingConverterManager(config)
-
-        options = manager._default_asr_options
-
-        assert isinstance(options, ApiAsrOptions)
-        assert str(options.url) == "http://localhost:8000/v1/audio/transcriptions"
-        assert options.model == "whisper-large-v3-turbo"
-        assert manager._resolve_asr_preset("remote_whisper") == options
 
     def test_disallowed_preset_rejected(self):
-        config = DoclingConverterManagerConfig(
-            allowed_asr_presets=[],
-            custom_asr_presets={"remote_whisper": _raw_api_asr_options()},
+        manager = DoclingConverterManager(
+            DoclingConverterManagerConfig(allowed_asr_presets=[])
         )
-        manager = DoclingConverterManager(config)
 
         with pytest.raises(ValueError, match="not allowed"):
             manager._resolve_asr_preset("whisper_large")
 
-    @pytest.mark.skipif(_HAS_ASR_REGISTRY, reason="Docling has ASR presets")
-    def test_allowed_preset_without_docling_registry_rejected(self):
-        """Without Docling's ASR registry, an allowed id must be custom."""
-        config = DoclingConverterManagerConfig(allowed_asr_presets=["whisper_large"])
-        manager = DoclingConverterManager(config)
-
-        with pytest.raises(ValueError, match="no built-in ASR presets"):
-            manager._resolve_asr_preset("whisper_large")
-
-    def test_raw_preset_without_kind_rejected(self):
-        raw_options = _raw_api_asr_options()
-        del raw_options["kind"]
-        config = DoclingConverterManagerConfig(
-            custom_asr_presets={"remote_whisper": raw_options},
-        )
-        manager = DoclingConverterManager(config)
-
-        with pytest.raises(ValueError, match="'kind'"):
-            manager._resolve_asr_preset("remote_whisper")
-
     @pytest.mark.parametrize(
         "config",
         [
+            {"default_asr_preset": "no_such_preset"},
+            {"default_asr_preset": "whisper_tiny_transformers"},
             {"default_asr_preset": "no_such_preset", "allowed_asr_presets": []},
-            {
-                "default_asr_preset": "x",
-                "custom_asr_presets": {"x": {"url": "http://h/v1"}},
-            },
         ],
     )
     def test_wrong_default_preset_fails_at_startup(self, config):
-        """A wrong default ASR preset stops the manager from being built."""
+        """A wrong default ASR preset stops the manager from being built. The
+        engine-specific CLI names are not service presets.
+        """
         with pytest.raises(ValueError, match="Invalid default ASR preset"):
             DoclingConverterManager(DoclingConverterManagerConfig(**config))
 
-    def test_unused_wrong_custom_preset_does_not_break_pdf(self):
-        """A bad custom preset that is not the default only fails when chosen."""
-        raw_options = _raw_api_asr_options()
-        del raw_options["kind"]
-        manager = DoclingConverterManager(
-            DoclingConverterManagerConfig(custom_asr_presets={"bad": raw_options})
-        )
-
-        converter = manager.get_converter(
-            manager.get_converter_options(ConvertDocumentsOptions())
-        )
-
-        assert converter is not None
-
-    @requires_asr_request_fields
     def test_request_selects_docling_preset(self):
         manager = DoclingConverterManager(DoclingConverterManagerConfig())
 
         options = _audio_asr_options(
-            manager, ConvertDocumentsOptions(asr_preset="whisper_tiny_transformers")
+            manager, ConvertDocumentsOptions(asr_preset="whisper_turbo")
         )
 
-        assert isinstance(options, InlineAsrTransformersOptions)
-        assert options.repo_id == "openai/whisper-tiny"
+        assert options == InlineAsrOptions.from_preset(
+            "whisper_turbo", device=manager._asr_device
+        )
 
-    @requires_asr_request_fields
-    def test_request_selects_custom_preset(self):
-        manager = DoclingConverterManager(
-            DoclingConverterManagerConfig(
-                custom_asr_presets={"remote_whisper": _raw_api_asr_options()}
+    def test_request_engine_specific_name_rejected(self):
+        manager = DoclingConverterManager(DoclingConverterManagerConfig())
+
+        with pytest.raises(ValueError, match="not allowed"):
+            manager.get_converter_options(
+                ConvertDocumentsOptions(asr_preset="whisper_tiny_transformers")
             )
-        )
 
-        options = _audio_asr_options(
-            manager, ConvertDocumentsOptions(asr_preset="remote_whisper")
-        )
-
-        assert isinstance(options, ApiAsrOptions)
-        assert options.model == "whisper-large-v3-turbo"
-
-    @requires_asr_request_fields
     def test_request_preset_outside_allow_list_rejected(self):
         manager = DoclingConverterManager(
             DoclingConverterManagerConfig(allowed_asr_presets=["whisper_tiny"])
@@ -1237,29 +1133,8 @@ class TestAsrPresets:
                 ConvertDocumentsOptions(asr_preset="whisper_turbo")
             )
 
-    @requires_asr_request_fields
-    def test_request_custom_config_needs_permission(self):
-        request = ConvertDocumentsOptions(asr_custom_config=_raw_api_asr_options())
-
-        with pytest.raises(ValueError, match="Custom ASR configuration is not allowed"):
-            DoclingConverterManager(
-                DoclingConverterManagerConfig()
-            ).get_converter_options(request)
-
-        manager = DoclingConverterManager(
-            DoclingConverterManagerConfig(allow_custom_asr_config=True)
-        )
-        options = _audio_asr_options(manager, request)
-        assert isinstance(options, ApiAsrOptions)
-        assert str(options.url) == "http://localhost:8000/v1/audio/transcriptions"
-
-    @requires_asr_request_fields
     def test_asr_options_are_part_of_the_converter_cache_key(self):
-        manager = DoclingConverterManager(
-            DoclingConverterManagerConfig(
-                custom_asr_presets={"remote_whisper": _raw_api_asr_options()}
-            )
-        )
+        manager = DoclingConverterManager(DoclingConverterManagerConfig())
 
         def converter(**fields):
             return manager.get_converter(
@@ -1269,11 +1144,11 @@ class TestAsrPresets:
         default = converter()
         assert converter() is default
         assert converter(asr_preset="default") is default
-        remote = converter(asr_preset="remote_whisper")
-        assert remote is not default
-        assert converter(asr_preset="remote_whisper") is remote
-        tiny = converter(asr_preset="whisper_tiny_transformers")
-        assert tiny is not default and tiny is not remote
+        turbo = converter(asr_preset="whisper_turbo")
+        assert turbo is not default
+        assert converter(asr_preset="whisper_turbo") is turbo
+        small = converter(asr_preset="whisper_small")
+        assert small is not default and small is not turbo
 
 
 class TestConvertDocumentsSetupFailureTagging:

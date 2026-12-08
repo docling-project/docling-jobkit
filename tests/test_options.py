@@ -20,7 +20,7 @@ from docling.datamodel.pipeline_options import (
     VideoPipelineOptions,
     VlmPipelineOptions,
 )
-from docling.datamodel.pipeline_options_asr_model import ApiAsrOptions
+from docling.datamodel.pipeline_options_asr_model import InlineAsrOptions
 from docling.document_converter import (
     AudioFormatOption,
     EpubFormatOption,
@@ -578,35 +578,14 @@ def test_audio_and_video_get_artifacts_path_and_request_options(tmp_path):
         assert options.asr_options == AsrPipelineOptions().asr_options
 
 
-def test_remote_asr_preset_reaches_audio_and_video():
-    """A remote ASR server configured as the default preset is used for audio
-    and video, instead of Docling's in-process Whisper model.
-    """
+def test_default_asr_preset_reaches_audio_and_video():
+    """The server's default ASR preset is used for audio and video."""
     m = DoclingConverterManager(
-        config=DoclingConverterManagerConfig(
-            enable_remote_services=True,
-            default_asr_preset="parakeet",
-            custom_asr_presets={
-                "parakeet": {
-                    "kind": "api_model_options",
-                    "url": "http://host.docker.internal:5002/v1/audio/transcriptions",
-                    "model": "parakeet-tdt-0.6b-v3",
-                    "headers": {"Authorization": "Bearer test"},
-                    "language": "en",
-                }
-            },
-        )
+        config=DoclingConverterManagerConfig(default_asr_preset="whisper_turbo")
     )
+    expected = InlineAsrOptions.from_preset("whisper_turbo", device=m._asr_device)
 
     for input_format, options in _audio_video_pipeline_options(
         m, ConvertDocumentsOptions()
     ).items():
-        assert isinstance(options.asr_options, ApiAsrOptions), input_format
-        assert (
-            str(options.asr_options.url)
-            == "http://host.docker.internal:5002/v1/audio/transcriptions"
-        )
-        assert options.asr_options.model == "parakeet-tdt-0.6b-v3"
-        assert options.asr_options.headers == {"Authorization": "Bearer test"}
-        assert options.asr_options.language == "en"
-        assert options.enable_remote_services is True
+        assert options.asr_options == expected, input_format
