@@ -38,12 +38,20 @@ def _reset_state():
 
 def test_resolve_account_name_builds_blob_url():
     account = resolve_azure_account("myacct", trusted=False)
-    assert (account.name, account.url) == ("myacct", "https://myacct.blob.core.windows.net")
+    assert (account.name, account.url) == (
+        "myacct",
+        "https://myacct.blob.core.windows.net",
+    )
 
 
 def test_resolve_account_url_on_azure_host_is_allowed():
-    account = resolve_azure_account("https://myacct.blob.core.windows.net/", trusted=False)
-    assert (account.name, account.url) == ("myacct", "https://myacct.blob.core.windows.net")
+    account = resolve_azure_account(
+        "https://myacct.blob.core.windows.net/", trusted=False
+    )
+    assert (account.name, account.url) == (
+        "myacct",
+        "https://myacct.blob.core.windows.net",
+    )
 
 
 @pytest.mark.parametrize(
@@ -68,7 +76,9 @@ def test_resolve_untrusted_account_rejects_hostile_values(value: str):
 
 
 def test_resolve_trusted_account_allows_private_endpoint_but_not_http():
-    account = resolve_azure_account("https://acct.privatelink.example.net", trusted=True)
+    account = resolve_azure_account(
+        "https://acct.privatelink.example.net", trusted=True
+    )
     assert account.url == "https://acct.privatelink.example.net"
     with pytest.raises(ValueError):
         resolve_azure_account("http://acct.privatelink.example.net", trusted=True)
@@ -79,8 +89,12 @@ def test_resolve_trusted_account_allows_private_endpoint_but_not_http():
 
 def test_connection_string_still_used_when_present():
     with patch.object(helper, "BlobServiceClient") as client_cls:
-        get_azure_blob_connection(_coords(connection_string="UseDevelopmentStorage=true"))
-    client_cls.from_connection_string.assert_called_once_with("UseDevelopmentStorage=true")
+        get_azure_blob_connection(
+            _coords(connection_string="UseDevelopmentStorage=true")
+        )
+    client_cls.from_connection_string.assert_called_once_with(
+        "UseDevelopmentStorage=true"
+    )
     client_cls.assert_not_called()
 
 
@@ -95,7 +109,9 @@ def test_opt_in_uses_default_azure_credential():
     credential = object()
     with (
         patch.object(helper, "BlobServiceClient") as client_cls,
-        patch("azure.identity.DefaultAzureCredential", return_value=credential) as cred_cls,
+        patch(
+            "azure.identity.DefaultAzureCredential", return_value=credential
+        ) as cred_cls,
         allow_default_azure_credential(),
     ):
         get_azure_blob_connection(_coords("myacct"))
@@ -189,7 +205,9 @@ def test_long_url_lifetime_does_not_refetch_the_key_every_call():
     kwargs = dict(account_url="u", min_remaining=timedelta(days=7))
 
     sas.get_cached_user_delegation_key(service, now=now, **kwargs)
-    sas.get_cached_user_delegation_key(service, now=now + timedelta(minutes=1), **kwargs)
+    sas.get_cached_user_delegation_key(
+        service, now=now + timedelta(minutes=1), **kwargs
+    )
 
     service.get_user_delegation_key.assert_called_once()
 
