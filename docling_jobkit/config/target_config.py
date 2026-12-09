@@ -2,6 +2,8 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from docling.datamodel.service.sources import AzureBlobCoordinates, S3Coordinates
 
+from docling_jobkit.config.azure_account import resolve_azure_account
+
 
 class S3PresignedConfig(BaseModel):
     """Server-managed presigned target policy injected by docling-serve.
@@ -27,7 +29,12 @@ class AzurePresignedConfig(BaseModel):
 
     @model_validator(mode="after")
     def validate_account_key_connection_string(self) -> "AzurePresignedConfig":
-        values = _parse_connection_string(self.azure_coords.connection_string)
+        connection_string = self.azure_coords.connection_string
+        if not connection_string:
+            # Credential-based access. SAS URLs use a user delegation key.
+            resolve_azure_account(self.azure_coords.account_name, trusted=True)
+            return self
+        values = _parse_connection_string(connection_string)
         account_name = values.get("accountname")
         if not account_name:
             raise ValueError(
@@ -46,7 +53,10 @@ class AzurePresignedConfig(BaseModel):
             )
         return self
 
-    def get_account_key(self) -> str:
+    def get_account_key(self) -> str | None:
+        """Return the account key, or ``None`` for credential-based access."""
+        if not self.azure_coords.connection_string:
+            return None
         return _parse_connection_string(self.azure_coords.connection_string)[
             "accountkey"
         ]
