@@ -1,3 +1,4 @@
+import re
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterator
@@ -54,6 +55,22 @@ def _should_ignore_file(file_path: Path) -> bool:
     return False
 
 
+_BRACE_GROUP = re.compile(r"\{([^{}]*,[^{}]*)\}")
+
+
+def _expand_braces(pattern: str) -> list[str]:
+    """Expand `{a,b}` groups, innermost first. Other braces stay literal."""
+    group = _BRACE_GROUP.search(pattern)
+    if group is None:
+        return [pattern]
+    head, tail = pattern[: group.start()], pattern[group.end() :]
+    return [
+        expanded
+        for alternative in group.group(1).split(",")
+        for expanded in _expand_braces(head + alternative + tail)
+    ]
+
+
 class LocalPathFileIdentifier(BaseModel):
     path: Path
     size: int
@@ -97,12 +114,16 @@ class LocalPathSourceProcessor(
             )
         elif path.is_dir():
             # Directory case - use glob or rglob based on recursive setting
-            if self._source.recursive:
-                # Recursive traversal
-                files = path.rglob(self._source.pattern)
-            else:
-                # Non-recursive traversal
-                files = path.glob(self._source.pattern)
+            glob = path.rglob if self._source.recursive else path.glob
+            patterns = _expand_braces(self._source.pattern)
+            # One glob per brace alternative, a file matched twice is listed once
+            files = (
+                glob(patterns[0])
+                if len(patterns) == 1
+                else dict.fromkeys(
+                    file_path for pattern in patterns for file_path in glob(pattern)
+                )
+            )
 
             for file_path in files:
                 # Only yield actual files, not directories
