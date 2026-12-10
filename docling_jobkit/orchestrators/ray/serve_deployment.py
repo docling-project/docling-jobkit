@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import datetime
 import gc
 import logging
@@ -10,8 +11,11 @@ import shutil
 import tempfile
 import threading
 import time
+from collections.abc import Awaitable, Callable
+from contextlib import ExitStack
 from copy import deepcopy
 from dataclasses import dataclass
+from functools import partial
 from io import BytesIO
 from pathlib import Path
 from typing import Any, Iterator, Optional, cast
@@ -27,29 +31,44 @@ from docling.datamodel.base_models import (
     ErrorItem,
 )
 from docling.datamodel.document import ConversionResult
+from docling.datamodel.extraction import DocumentExtractionResult, ExtractionSpec
 from docling.datamodel.service.callbacks import (
     ProgressSetNumDocs,
     ProgressUpdateProcessed,
 )
-from docling.datamodel.service.options import ConvertDocumentsOptions
+from docling.datamodel.service.options import (
+    ConvertDocumentsOptions,
+    ExtractDocumentsOptions,
+)
 from docling.datamodel.service.responses import FailurePhase, PublicFailureInfo
 from docling.datamodel.service.sources import FileSource, HttpSource, S3Coordinates
 from docling.datamodel.service.targets import PresignedUrlTarget
 from docling.datamodel.service.tasks import TaskType
+from docling.datamodel.settings import settings as docling_settings
 from docling.utils.profiling import ProfilingItem
 from docling_core.types.doc.document import DoclingDocument
 
-from docling_jobkit.connectors.connector_factory import get_target_connector_factory
+from docling_jobkit.connectors.artifact_paths import hash_path_component
+from docling_jobkit.connectors.connector_factory import (
+    get_source_connector_factory,
+    get_target_connector_factory,
+)
 from docling_jobkit.connectors.source_processor import (
+    ConverterSource,
     DocumentChunk,
     SourceDocumentRef,
 )
 from docling_jobkit.connectors.source_processor_factory import get_source_processor
-from docling_jobkit.convert.chunk_execution import open_chunk_sources
+from docling_jobkit.convert.chunk_execution import _resolve_headers, open_chunk_sources
 from docling_jobkit.convert.chunking import (
     DocumentChunkerManager,
     process_chunkable_results,
 )
+from docling_jobkit.convert.extraction_manager import (
+    DocumentExtractionManager,
+    DocumentExtractionManagerConfig,
+)
+from docling_jobkit.convert.extraction_results import ExtractionResultWriter
 from docling_jobkit.convert.manager import (
     DoclingConverterManager,
     DoclingConverterManagerConfig,
@@ -67,7 +86,10 @@ from docling_jobkit.convert.results import (
     _process_exportable_results_internal,
     process_exportable_results,
 )
-from docling_jobkit.convert.source_expansion import expand_task_sources
+from docling_jobkit.convert.source_expansion import (
+    expand_task_sources,
+    expand_task_sources_with_identities,
+)
 from docling_jobkit.datamodel.convert import normalize_page_range
 from docling_jobkit.datamodel.exportable_document import (
     ExportableDocument,
@@ -78,10 +100,12 @@ from docling_jobkit.datamodel.result import (
     DocumentArtifactItem,
     ExportDocumentResponse,
     ExportResult,
+    ExtractionTaskResult,
     PresignedArtifactResult,
     RemoteTargetResult,
     ResultType,
 )
+from docling_jobkit.datamodel.source_identity import SourceIdentity
 from docling_jobkit.datamodel.task import Task
 from docling_jobkit.datamodel.task_meta import TaskStatus
 from docling_jobkit.orchestrators.callback_invoker import CallbackInvoker
@@ -109,6 +133,8 @@ from docling_jobkit.orchestrators.ray.models import (
     ConverterFailureResult,
     ConverterRequest,
     ConverterTaskResult,
+    ExtractChunkRequest,
+    ExtractPassthroughRequest,
     MaterializedConvertRequest,
     PassthroughTaskRequest,
     SliceConvertRequest,
@@ -348,6 +374,19 @@ def _validate_no_s3_source_in_passthrough(task: Task) -> None:
         )
 
 
+def _source_filename(source: ConverterSource) -> str:
+    if isinstance(source, DocumentStream):
+        return source.name
+    return str(source).split("?", 1)[0].rstrip("/").rsplit("/", 1)[-1] or "document"
+
+
+def _rewound(source: ConverterSource) -> ConverterSource:
+    """Return the source ready to read again; a retry must not see an empty stream."""
+    if isinstance(source, DocumentStream):
+        source.stream.seek(0)
+    return source
+
+
 def _offset_chunk_refs(
     chunk: DocumentChunk[Any, Any], source_index_offset: int, chunk_index: int
 ) -> DocumentChunk[Any, Any]:
@@ -363,8 +402,26 @@ def _aggregate_s3_fanout_results(
     child_results: list[ConverterTaskResult],
     processing_time: float,
 ) -> DoclingTaskResult:
-    result: PresignedArtifactResult | RemoteTargetResult
-    if all(
+    result: PresignedArtifactResult | RemoteTargetResult | ExtractionTaskResult
+    if child_results and all(
+        isinstance(child_result.task_result.result, ExtractionTaskResult)
+        for child_result in child_results
+    ):
+        # Children arrive in dispatch order; a stable sort on the request index
+        # keeps each source's expanded order.
+        result = ExtractionTaskResult(
+            documents=sorted(
+                (
+                    document
+                    for child_result in child_results
+                    for document in cast(
+                        ExtractionTaskResult, child_result.task_result.result
+                    ).documents
+                ),
+                key=lambda document: document.source_index,
+            )
+        )
+    elif all(
         isinstance(child_result.task_result.result, PresignedArtifactResult)
         for child_result in child_results
     ):
@@ -777,6 +834,8 @@ class DoclingProcessorConverterDeployment:
 
         self.config = config
         self.converter_manager_config = converter_manager_config
+        # Let docling's model-backend clients include raw transport errors.
+        docling_settings.debug.error_details = config.debug_error_details
 
         try:
             replica_context = serve.get_replica_context()
@@ -789,6 +848,9 @@ class DoclingProcessorConverterDeployment:
             self.replica_id,
         )
         self.cm = DoclingConverterManager(config=converter_manager_config)
+        # Extraction manager shares the converter config's limits/plugins/artifacts
+        # and carries its own operator model-gating fields (see §3.3/§3.5).
+        self.ecm: DocumentExtractionManager | None = None
         _log.setLevel(self.config.log_level.upper())
         self.scratch_dir = config.scratch_dir
         if self.scratch_dir is not None:
@@ -822,7 +884,7 @@ class DoclingProcessorConverterDeployment:
             self._metrics_call_count += 1
         return self.metrics
 
-    async def process_converter_request(
+    async def process_converter_request(  # noqa: C901
         self, request: ConverterRequest, tenant_id: str
     ) -> ConverterTaskResult | ConverterFailureResult | ObjectRef:
         if self.config.enable_oom_protection and PSUTIL_AVAILABLE:
@@ -866,6 +928,12 @@ class DoclingProcessorConverterDeployment:
                         },
                     )
                 )
+            self.documents_processed += result.task_result.num_converted
+        elif isinstance(request, (ExtractPassthroughRequest, ExtractChunkRequest)):
+            extraction = await self._process_extraction_request(request)
+            if isinstance(extraction, ConverterFailureResult):
+                return extraction
+            result = extraction
             self.documents_processed += result.task_result.num_converted
         elif isinstance(request, MaterializedConvertRequest):
             request_start = time.monotonic()
@@ -1088,6 +1156,217 @@ class DoclingProcessorConverterDeployment:
             chunker_manager = DocumentChunkerManager()
             self._chunker_manager = chunker_manager
         return chunker_manager
+
+    async def _process_extraction_request(
+        self, request: ExtractPassthroughRequest | ExtractChunkRequest
+    ) -> ConverterTaskResult | ConverterFailureResult:
+        """Extract documents one at a time and keep only the small outcomes.
+
+        Each document is fetched, extracted, written to the target and reported
+        before the next one is fetched. A retry covers only the document that
+        failed: a document that has an outcome is never extracted again, because
+        a repeated model call is billed again.
+        """
+        request_start = time.monotonic()
+        task = request.task
+        extract_options = task.extract_options
+        if extract_options is None:
+            raise RuntimeError("Extraction task is missing extract_options.")
+        extract_spec = task.extract_spec
+        if extract_spec is None:
+            raise RuntimeError("Extraction task is missing extract_spec.")
+        cm_config = self.converter_manager_config
+
+        def failure(exc: Exception) -> ConverterFailureResult:
+            return ConverterFailureResult(
+                failure=classify_ray_public_task_failure(
+                    exc,
+                    task_id=task.task_id,
+                    phase=FailurePhase.EXECUTION,
+                    details={
+                        "task_size": str(len(task.sources)),
+                        "target_kind": task_target_kind(task),
+                    },
+                )
+            )
+
+        try:
+            model_name = (
+                self._get_extraction_manager()
+                .resolve_extraction_model(extract_options)
+                .model_spec.name
+            )
+        except Exception as exc:
+            return failure(exc)
+
+        with ExitStack() as stack:
+            work: list[tuple[SourceIdentity, str, Callable[[], ConverterSource]]]
+            if isinstance(request, ExtractChunkRequest):
+                processor = await asyncio.to_thread(
+                    stack.enter_context,
+                    get_source_processor(
+                        request.chunk.source,
+                        allow_external_plugins=cm_config.allow_external_plugins,
+                    ),
+                )
+                headers = _resolve_headers(processor, request.chunk.refs)
+                work = [
+                    (
+                        SourceIdentity(
+                            source_index=ref.source_index,
+                            source_uri=ref.source_uri,
+                            source_key=hash_path_component(ref.source_uri),
+                        ),
+                        ref.filename,
+                        partial(
+                            processor.fetch_converter_source_by_ref,
+                            ref,
+                            max_file_size=cm_config.max_file_size,
+                        ),
+                    )
+                    for ref in request.chunk.refs
+                ]
+                total_docs = request.expected_doc_count
+                callback_mode = _SOURCE_CHUNK_CALLBACK_MODE
+            else:
+                # Inline sources only (file, HTTP, streams): their expansion
+                # holds what the request already carries.
+                expanded = await self._run_with_retry(
+                    task.task_id,
+                    lambda: expand_task_sources_with_identities(
+                        task,
+                        max_file_size=cm_config.max_file_size,
+                        allow_external_plugins=cm_config.allow_external_plugins,
+                    ),
+                    task=task,
+                )
+                if isinstance(expanded, ConverterFailureResult):
+                    return expanded
+                sources, identities, headers = expanded
+                if request.source_indices is not None:
+                    identities = [
+                        dataclasses.replace(
+                            identity,
+                            source_index=request.source_indices[identity.source_index],
+                        )
+                        for identity in identities
+                    ]
+                work = [
+                    (identity, _source_filename(source), partial(_rewound, source))
+                    for identity, source in zip(identities, sources, strict=True)
+                ]
+                total_docs = len(work)
+                callback_mode = (
+                    CallbackMode.FULL
+                    if request.source_indices is None
+                    else _SOURCE_CHUNK_CALLBACK_MODE
+                )
+
+            callback_invoker = CallbackInvoker() if task.callbacks else None
+            if callback_invoker is not None and callback_mode == CallbackMode.FULL:
+                callback_invoker.invoke_callbacks_async(
+                    callbacks=task.callbacks,
+                    task_id=task.task_id,
+                    progress=ProgressSetNumDocs(num_docs=total_docs),
+                )
+            writer = stack.enter_context(
+                ExtractionResultWriter(
+                    task,
+                    total_docs=total_docs,
+                    presigned_config=self.config.presigned_config,
+                    callback_invoker=callback_invoker,
+                    callback_mode=callback_mode,
+                    debug_error_details=self.config.debug_error_details,
+                    allow_external_plugins=cm_config.allow_external_plugins,
+                    model_name=model_name,
+                )
+            )
+            for identity, filename, fetch in work:
+                try:
+                    outcome = await self._run_with_retry(
+                        f"{task.task_id}:{identity.source_key}",
+                        partial(
+                            self._extract_one,
+                            fetch,
+                            extract_spec,
+                            extract_options,
+                            headers,
+                        ),
+                        task=task,
+                    )
+                except Exception as exc:
+                    if is_request_wide_capability_failure(exc):
+                        return failure(exc)
+                    await asyncio.to_thread(
+                        writer.add_failure,
+                        identity,
+                        filename,
+                        build_public_error_item(exc),
+                    )
+                    continue
+                if isinstance(outcome, ConverterFailureResult):
+                    await asyncio.to_thread(
+                        writer.add_failure,
+                        identity,
+                        filename,
+                        build_public_error_item_from_failure(outcome.failure),
+                    )
+                else:
+                    await asyncio.to_thread(writer.add, outcome, identity)
+                del outcome
+            try:
+                task_result, processed_docs = writer.finish(request_start)
+            except Exception as exc:
+                return failure(exc)
+        return ConverterTaskResult(
+            task_result=task_result, processed_docs=processed_docs
+        )
+
+    def _extract_one(
+        self,
+        fetch: Callable[[], ConverterSource],
+        extract_spec: ExtractionSpec,
+        extract_options: ExtractDocumentsOptions,
+        headers: Optional[dict[str, Any]],
+    ) -> DocumentExtractionResult:
+        """Fetch and extract one document. Its bytes are dropped on return."""
+        results = list(
+            self._get_extraction_manager().extract_documents(
+                sources=[fetch()],
+                extraction_spec=extract_spec,
+                options=extract_options,
+                headers=headers,
+            )
+        )
+        if len(results) != 1:
+            raise RuntimeError("Extraction did not return exactly one result.")
+        return results[0]
+
+    def _get_extraction_manager(self) -> DocumentExtractionManager:
+        manager = self.ecm
+        if manager is None:
+            config = self.converter_manager_config
+            manager = DocumentExtractionManager(
+                DocumentExtractionManagerConfig(
+                    artifacts_path=config.artifacts_path,
+                    options_cache_size=config.options_cache_size,
+                    enable_remote_services=config.enable_remote_services,
+                    allow_external_plugins=config.allow_external_plugins,
+                    max_num_pages=config.max_num_pages,
+                    max_file_size=config.max_file_size,
+                    default_extraction_preset=config.default_extraction_preset,
+                    allowed_extraction_presets=config.allowed_extraction_presets,
+                    custom_extraction_presets=config.custom_extraction_presets,
+                    allow_custom_extraction_config=config.allow_custom_extraction_config,
+                    allowed_extraction_engines=config.allowed_extraction_engines,
+                    allowed_formats=config.allowed_extraction_formats,
+                    strip_extraction_schema_annotations=(
+                        config.strip_extraction_schema_annotations
+                    ),
+                )
+            )
+            self.ecm = manager
+        return manager
 
     def _build_task_result(
         self,
@@ -1607,6 +1886,8 @@ class DoclingProcessorCoordinatorDeployment:
             return await self._process_convert_task(task, workdir)
         if task.task_type == TaskType.CHUNK:
             return await self._process_chunk_task(task, workdir)
+        if task.task_type == TaskType.EXTRACT:
+            return await self._process_extract_task(task, workdir)
         raise ValueError(f"Unknown task type: {task.task_type}")
 
     def _with_default_document_timeout(self, task: Task) -> Task:
@@ -1783,6 +2064,181 @@ class DoclingProcessorCoordinatorDeployment:
             return converter_result
         return converter_result.task_result
 
+    async def _process_extract_task(
+        self, task: Task, workdir: Path
+    ) -> DoclingTaskResult | ConverterFailureResult:
+        """Extract inline sources in one call and expandable sources per chunk.
+
+        Chunks list only refs (metadata); each converter request fetches and
+        extracts its refs one at a time, so no replica holds a whole prefix.
+        """
+        del workdir
+        source_factory = get_source_connector_factory(
+            self.converter_manager_config.allow_external_plugins
+        )
+        expandable = [
+            index
+            for index, source in enumerate(task.sources)
+            if not isinstance(source, DocumentStream)
+            and source_factory.is_expandable(source)
+        ]
+        if not expandable:
+            converter_result = await self._run_single_converter_call(
+                task, ExtractPassthroughRequest(task=task)
+            )
+            if isinstance(converter_result, ConverterFailureResult):
+                return converter_result
+            return converter_result.task_result
+
+        task_start = time.monotonic()
+        timeout = self.config.s3_source_listing_timeout_s
+        try:
+            chunks: list[DocumentChunk[Any, Any]] = await asyncio.wait_for(
+                asyncio.to_thread(
+                    lambda: list(self._iter_extraction_chunks(task, expandable))
+                ),
+                timeout=timeout,
+            )
+        except asyncio.TimeoutError:
+            raise RuntimeError(
+                f"Source listing timed out after {timeout}s — verify that the "
+                "source is reachable and the supplied credentials are valid."
+            )
+        inline = sorted(set(range(len(task.sources))) - set(expandable))
+        total_docs = len(inline) + sum(len(chunk.refs) for chunk in chunks)
+        if not total_docs:
+            raise RuntimeError("No documents were extracted.")
+        callback_invoker = CallbackInvoker() if task.callbacks else None
+        if callback_invoker is not None:
+            callback_invoker.invoke_callbacks_async(
+                callbacks=task.callbacks,
+                task_id=task.task_id,
+                progress=ProgressSetNumDocs(num_docs=total_docs),
+            )
+
+        results: list[ConverterTaskResult] = []
+        if inline:
+            inline_task = task.model_copy(
+                update={"sources": [task.sources[i] for i in inline]}
+            )
+            inline_result = await self._run_single_converter_call(
+                inline_task,
+                ExtractPassthroughRequest(task=inline_task, source_indices=inline),
+            )
+            if isinstance(inline_result, ConverterFailureResult):
+                return inline_result
+            results.append(inline_result)
+
+        def _on_request_wide_failure(
+            completed_results: list[ConverterTaskResult],
+        ) -> None:
+            done = results + completed_results
+            _emit_s3_update_processed(
+                task,
+                callback_invoker,
+                done,
+                _aggregate_s3_fanout_results(task, done, time.monotonic() - task_start),
+            )
+
+        results += await self._fan_out_chunks(
+            task,
+            chunks,
+            execute=lambda chunk: self._execute_extract_chunk(chunk, task, total_docs),
+            on_failure=lambda chunk, error: self._handle_failed_extract_chunk(
+                chunk=chunk,
+                error=error,
+                task=task,
+                total_docs=total_docs,
+                callback_invoker=callback_invoker,
+            ),
+            on_request_wide_failure=_on_request_wide_failure,
+        )
+        aggregated = _aggregate_s3_fanout_results(
+            task, results, time.monotonic() - task_start
+        )
+        _emit_s3_update_processed(task, callback_invoker, results, aggregated)
+        return aggregated
+
+    def _iter_extraction_chunks(
+        self, task: Task, source_indices: list[int]
+    ) -> Iterator[DocumentChunk[Any, Any]]:
+        """List ref chunks; each ref keeps its original request index."""
+        chunk_index = 0
+        for source_index in source_indices:
+            with get_source_processor(
+                task.sources[source_index],
+                allow_external_plugins=(
+                    self.converter_manager_config.allow_external_plugins
+                ),
+            ) as source_processor:
+                for chunk in source_processor.iterate_document_chunks(
+                    self.config.s3_dispatch_batch_size
+                ):
+                    yield DocumentChunk(
+                        source=chunk.source,
+                        refs=[
+                            ref.model_copy(update={"source_index": source_index})
+                            for ref in chunk.refs
+                        ],
+                        chunk_index=chunk_index,
+                    )
+                    chunk_index += 1
+
+    async def _execute_extract_chunk(
+        self,
+        chunk: DocumentChunk[Any, Any],
+        task: Task,
+        expected_doc_count: int,
+    ) -> ConverterTaskResult | ConverterFailureResult:
+        child_task = task.model_copy(update={"sources": [chunk.source]})
+        return await _await_converter_response(
+            self.converter_handle.process_converter_request.remote(
+                request=ExtractChunkRequest(
+                    task=child_task,
+                    chunk=chunk,
+                    expected_doc_count=expected_doc_count,
+                ),
+                tenant_id=task.metadata.get("tenant_id", "default"),
+            ),
+            self._converter_timeout_s(len(chunk.refs)),
+        )
+
+    def _handle_failed_extract_chunk(
+        self,
+        *,
+        chunk: DocumentChunk[Any, Any],
+        error: ErrorItem,
+        task: Task,
+        total_docs: int,
+        callback_invoker: Optional[CallbackInvoker],
+    ) -> ConverterTaskResult:
+        """Report every ref of a failed chunk as a failed document.
+
+        The chunk is not sent again: its replica may have extracted some refs
+        already, and a repeated model call is billed again.
+        """
+        writer = ExtractionResultWriter(
+            task,
+            total_docs=total_docs,
+            callback_invoker=callback_invoker,
+            callback_mode=_SOURCE_CHUNK_CALLBACK_MODE,
+            debug_error_details=self.config.debug_error_details,
+        )
+        for ref in chunk.refs:
+            writer.add_failure(
+                SourceIdentity(
+                    source_index=ref.source_index,
+                    source_uri=ref.source_uri,
+                    source_key=hash_path_component(ref.source_uri),
+                ),
+                ref.filename,
+                error,
+            )
+        task_result, processed_docs = writer.finish(time.monotonic())
+        return ConverterTaskResult(
+            task_result=task_result, processed_docs=processed_docs
+        )
+
     async def _converter_unit_ceiling(self, tenant_id: str) -> int:
         """Per-tenant in-flight converter-unit ceiling (= max_concurrent_tasks)."""
         limits = await self.redis_manager.get_tenant_limits(tenant_id)
@@ -1912,6 +2368,57 @@ class DoclingProcessorCoordinatorDeployment:
                 progress=ProgressSetNumDocs(num_docs=total_docs),
             )
 
+        def _on_request_wide_failure(
+            completed_results: list[ConverterTaskResult],
+        ) -> None:
+            _emit_s3_update_processed(
+                task,
+                callback_invoker,
+                completed_results,
+                _aggregate_s3_fanout_results(
+                    task, completed_results, time.monotonic() - task_start
+                ),
+            )
+
+        ordered_results = await self._fan_out_chunks(
+            task,
+            all_chunks,
+            execute=lambda chunk: self._execute_source_chunk(chunk, task, total_docs),
+            on_failure=lambda chunk, error: self._handle_failed_source_chunk(
+                chunk=chunk,
+                error=error,
+                task=task,
+                total_docs=total_docs,
+                callback_invoker=callback_invoker,
+            ),
+            on_request_wide_failure=_on_request_wide_failure,
+        )
+        aggregated = _aggregate_s3_fanout_results(
+            task=task,
+            child_results=ordered_results,
+            processing_time=time.monotonic() - task_start,
+        )
+        _emit_s3_update_processed(task, callback_invoker, ordered_results, aggregated)
+
+        return aggregated
+
+    async def _fan_out_chunks(
+        self,
+        task: Task,
+        chunks: list[DocumentChunk[Any, Any]],
+        *,
+        execute: Callable[
+            [DocumentChunk[Any, Any]], Awaitable[ConverterTaskResult | Any]
+        ],
+        on_failure: Callable[[DocumentChunk[Any, Any], ErrorItem], ConverterTaskResult],
+        on_request_wide_failure: Callable[[list[ConverterTaskResult]], None],
+    ) -> list[ConverterTaskResult]:
+        """Run one converter request per chunk and return the results in chunk order.
+
+        A failed chunk becomes document-level failures through ``on_failure``;
+        a request-wide capability failure calls ``on_request_wide_failure`` with
+        the finished results and is raised.
+        """
         # Fan-out is gated purely by the tenant's in-flight converter-unit budget
         # (= max_concurrent_tasks). A child only launches once a unit is acquired;
         # in-flight count therefore self-adjusts to available tenant capacity with
@@ -1924,7 +2431,7 @@ class DoclingProcessorCoordinatorDeployment:
         # logic. Keep the acquire/release semantics of both loops in sync.
         tenant_id = task.metadata.get("tenant_id", "default")
         ceiling = await self._converter_unit_ceiling(tenant_id)
-        pending_chunks = iter(all_chunks)
+        pending_chunks = iter(chunks)
         in_flight: dict[asyncio.Task[ConverterTaskResult], DocumentChunk[Any, Any]] = {}
         child_results: list[tuple[DocumentChunk[Any, Any], ConverterTaskResult]] = []
         next_chunk = next(pending_chunks, None)
@@ -1941,11 +2448,7 @@ class DoclingProcessorCoordinatorDeployment:
                         )
                     if granted == 0:
                         break  # at tenant ceiling; drain an in-flight child first
-                    in_flight[
-                        asyncio.create_task(
-                            self._execute_source_chunk(next_chunk, task, total_docs)
-                        )
-                    ] = next_chunk
+                    in_flight[asyncio.create_task(execute(next_chunk))] = next_chunk
                     next_chunk = next(pending_chunks, None)
                 if not in_flight:
                     # Fully starved: budget held by sibling tasks. Back off, retry.
@@ -1963,16 +2466,8 @@ class DoclingProcessorCoordinatorDeployment:
                         converter_result = await completed
                     except Exception as exc:
                         if is_request_wide_capability_failure(exc):
-                            completed_results = [result for _, result in child_results]
-                            _emit_s3_update_processed(
-                                task,
-                                callback_invoker,
-                                completed_results,
-                                _aggregate_s3_fanout_results(
-                                    task,
-                                    completed_results,
-                                    time.monotonic() - task_start,
-                                ),
+                            on_request_wide_failure(
+                                [result for _, result in child_results]
                             )
                             raise
                         _log.warning(
@@ -1982,12 +2477,8 @@ class DoclingProcessorCoordinatorDeployment:
                             task.task_id,
                             exc,
                         )
-                        converter_result = self._handle_failed_source_chunk(
-                            chunk=chunk,
-                            error=build_public_error_item(exc),
-                            task=task,
-                            total_docs=total_docs,
-                            callback_invoker=callback_invoker,
+                        converter_result = on_failure(
+                            chunk, build_public_error_item(exc)
                         )
                     else:
                         if isinstance(converter_result, ConverterFailureResult):
@@ -2005,14 +2496,11 @@ class DoclingProcessorCoordinatorDeployment:
                                 task.task_id,
                                 converter_result.failure.message,
                             )
-                            converter_result = self._handle_failed_source_chunk(
-                                chunk=chunk,
-                                error=build_public_error_item_from_failure(
+                            converter_result = on_failure(
+                                chunk,
+                                build_public_error_item_from_failure(
                                     converter_result.failure
                                 ),
-                                task=task,
-                                total_docs=total_docs,
-                                callback_invoker=callback_invoker,
                             )
                     child_results.append((chunk, converter_result))
         finally:
@@ -2030,14 +2518,7 @@ class DoclingProcessorCoordinatorDeployment:
                 child_results, key=lambda item: item[0].chunk_index
             )
         ]
-        aggregated = _aggregate_s3_fanout_results(
-            task=task,
-            child_results=ordered_results,
-            processing_time=time.monotonic() - task_start,
-        )
-        _emit_s3_update_processed(task, callback_invoker, ordered_results, aggregated)
-
-        return aggregated
+        return ordered_results
 
     def _handle_failed_source_chunk(
         self,

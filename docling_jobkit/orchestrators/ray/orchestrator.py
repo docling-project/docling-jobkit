@@ -15,9 +15,13 @@ from ray import serve
 from ray.serve.schema import ApplicationStatus
 
 from docling.datamodel.base_models import DocumentStream
+from docling.datamodel.extraction import ExtractionSpec
 from docling.datamodel.service.callbacks import CallbackSpec
 from docling.datamodel.service.chunking import BaseChunkerOptions
-from docling.datamodel.service.options import ConvertDocumentsOptions
+from docling.datamodel.service.options import (
+    ConvertDocumentsOptions,
+    ExtractDocumentsOptions,
+)
 from docling.datamodel.service.requests import FileSourceRequest
 from docling.datamodel.service.tasks import TaskType
 
@@ -66,6 +70,11 @@ def _validate_expandable_source_targets(
         for source in sources
     )
     if not has_expandable_source:
+        return
+    if task_type == TaskType.EXTRACT:
+        # Extraction aggregates every target kind, also in-body, across its
+        # source chunks (see _process_extract_task), so it has no
+        # storage-target requirement here.
         return
 
     target_factory = get_target_connector_factory(allow_external_plugins)
@@ -634,7 +643,10 @@ class RayOrchestrator(BaseOrchestrator):
         callbacks: list[CallbackSpec] | None = None,
         metadata: dict[str, Any] | None = None,
         targets: list[TaskTarget] | None = None,
+        extract_options: ExtractDocumentsOptions | None = None,
+        extract_spec: ExtractionSpec | None = None,
         target_document_version: str | None = None,
+        target_extraction_version: str | None = None,
     ) -> Task:
         """Enqueue a task for processing.
 
@@ -650,6 +662,7 @@ class RayOrchestrator(BaseOrchestrator):
             callbacks: List of callback specifications
             metadata: Optional metadata dict (e.g., {"tenant_id": "tenant123"})
             target_document_version: DoclingDocument version to project JSON output to
+            target_extraction_version: Extraction result version that the client accepts
 
         Returns:
             Created task
@@ -707,10 +720,13 @@ class RayOrchestrator(BaseOrchestrator):
                     "targets": resolved_targets,
                     "convert_options": convert_options,
                     "chunking_options": chunking_options,
+                    "extract_options": extract_options,
+                    "extract_spec": extract_spec,
                     "chunking_export_options": chunking_export_options,
                     "callbacks": callbacks or [],
                     "metadata": metadata or {},
                     "target_document_version": target_document_version,
+                    "target_extraction_version": target_extraction_version,
                 },
                 allow_external_plugins=allow_external_plugins,
             )
@@ -755,6 +771,7 @@ class RayOrchestrator(BaseOrchestrator):
                 task_size=len(sources),
                 status=TaskStatus.PENDING,
                 target_document_version=task.target_document_version,
+                target_extraction_version=task.target_extraction_version,
             )
             await self.redis_manager.enqueue_task(tenant_id, task)
             await self.init_task_tracking(task)

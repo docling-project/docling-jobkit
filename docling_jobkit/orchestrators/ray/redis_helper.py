@@ -617,6 +617,7 @@ class RedisStateManager:
         task_size: int,
         status: TaskStatus = TaskStatus.PENDING,
         target_document_version: Optional[str] = None,
+        target_extraction_version: Optional[str] = None,
     ) -> None:
         """Initialize task metadata.
 
@@ -627,6 +628,7 @@ class RedisStateManager:
             task_size: Number of documents associated with the task
             status: Initial task status
             target_document_version: DoclingDocument version requested by the client
+            target_extraction_version: Extraction result version that the client accepts
         """
         if not self.redis:
             await self.connect()
@@ -645,6 +647,8 @@ class RedisStateManager:
         }
         if target_document_version:
             metadata["target_document_version"] = target_document_version
+        if target_extraction_version:
+            metadata["target_extraction_version"] = target_extraction_version
 
         redis = self._ensure_redis()
         await redis.hset(task_key, mapping=metadata)  # type: ignore[misc]

@@ -46,6 +46,10 @@ class DocumentChunk(BaseModel, Generic[SourceT, FileIdentifierT]):
         return self.chunk_index
 
 
+class ChunkingNotSupportedError(RuntimeError):
+    """The connector cannot list its documents as refs."""
+
+
 class BaseSourceProcessor(
     Generic[SourceT, FileIdentifierT], AbstractContextManager, ABC
 ):
@@ -198,7 +202,7 @@ class BaseSourceProcessor(
     ) -> Iterator[DocumentChunk[SourceT, FileIdentifierT]]:
         ids_gen = self._list_document_ids()
         if ids_gen is None:
-            raise RuntimeError("Connector does not support chunking.")
+            raise ChunkingNotSupportedError("Connector does not support chunking.")
 
         chunk_index = 0
         source_index = 0
