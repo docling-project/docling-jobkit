@@ -63,6 +63,7 @@ def test_resolve_account_url_on_azure_host_is_allowed():
         "http://myacct.blob.core.windows.net",  # no TLS
         "https://user:pw@myacct.blob.core.windows.net",
         "https://myacct.blob.core.windows.net:8443",
+        "https://myacct.blob.core.windows.net:notaport",  # unparsable port
         "https://myacct.blob.core.windows.net/path",
         "https://myacct.blob.core.windows.net/?x=1",
         "169.254.169.254",
