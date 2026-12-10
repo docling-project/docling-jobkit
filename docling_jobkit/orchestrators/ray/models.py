@@ -285,14 +285,32 @@ class PassthroughTaskRequest(BaseModel):
 
 
 class ExtractPassthroughRequest(BaseModel):
-    """Passthrough extraction request (no S3 fan-out, no page slicing).
+    """Extraction of the sources that do not expand (file, HTTP, streams).
 
-    Parallel to ``PassthroughTaskRequest`` but for ``TaskType.EXTRACT``: the
-    converter replica expands the sources in place and runs one ``extract_all``.
+    The converter replica extracts these sources one at a time. When
+    ``source_indices`` is set, the request is one part of a fanned-out task and
+    the coordinator sends the task-level callbacks.
     """
 
     kind: str = Field(default="extract_passthrough")
-    task: Task = Field(description="Original parent extraction task")
+    task: Task = Field(description="Extraction task with the sources to extract")
+    source_indices: Optional[list[int]] = Field(
+        default=None,
+        description="Original request index of each task source; None keeps them",
+    )
+
+
+class ExtractChunkRequest(BaseModel):
+    """Extraction of one chunk of refs from an expandable source."""
+
+    kind: str = Field(default="extract_chunk")
+    task: Task = Field(description="Parent task metadata")
+    chunk: DocumentChunk = Field(
+        description="Data-only source chunk to fetch and extract"
+    )
+    expected_doc_count: int = Field(
+        description="Parent task document count used for callback context"
+    )
 
 
 class MaterializedConvertRequest(BaseModel):
@@ -326,6 +344,7 @@ class SliceConvertRequest(BaseModel):
 ConverterRequest = (
     PassthroughTaskRequest
     | ExtractPassthroughRequest
+    | ExtractChunkRequest
     | MaterializedConvertRequest
     | SourceChunkConvertRequest
     | SliceConvertRequest
