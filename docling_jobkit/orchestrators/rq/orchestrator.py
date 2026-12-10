@@ -181,6 +181,8 @@ class RQOrchestrator(BaseOrchestrator):
         target_document_version: str | None = None,
         target_extraction_version: str | None = None,
     ) -> Task:
+        if task_type == TaskType.EXTRACT:
+            raise NotImplementedError("Extraction tasks run only on the Ray engine.")
         resolved_targets = self._resolve_enqueue_targets(target, targets)
         self._validate_targets(resolved_targets)
         async with self._redis_gate.acquire(self.config.redis_gate_wait_timeout):

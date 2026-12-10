@@ -772,3 +772,16 @@ async def test_convert_with_callbacks(orchestrator: LocalOrchestrator, callback_
     assert len(final_callback["docs"]) == 1
     assert final_callback["docs"][0]["source"] == doc_filename.name
     assert final_callback["docs"][0]["status"] == ConversionStatus.SUCCESS
+
+
+@pytest.mark.asyncio
+async def test_enqueue_rejects_extraction():
+    cm = DoclingConverterManager(config=DoclingConverterManagerConfig())
+    orch = LocalOrchestrator(config=LocalOrchestratorConfig(), converter_manager=cm)
+
+    with pytest.raises(NotImplementedError, match="Ray engine"):
+        await orch.enqueue(
+            sources=[HttpSource(url="https://example.com/doc.pdf")],
+            task_type=TaskType.EXTRACT,
+        )
+    assert orch.tasks == {}
