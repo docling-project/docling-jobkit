@@ -5,7 +5,10 @@ from pydantic import BaseModel
 from docling.datamodel.base_models import DocumentStream
 
 from docling_jobkit.connectors.artifact_paths import hash_path_component
-from docling_jobkit.connectors.source_processor import ConverterSource
+from docling_jobkit.connectors.source_processor import (
+    ChunkingNotSupportedError,
+    ConverterSource,
+)
 from docling_jobkit.connectors.source_processor_factory import get_source_processor
 from docling_jobkit.datamodel.source_identity import SourceIdentity
 from docling_jobkit.datamodel.task import Task
@@ -80,9 +83,7 @@ def expand_task_sources_with_identities(
                                 ),
                                 ref.source_uri,
                             )
-                except RuntimeError as exc:
-                    if "does not support chunking" not in str(exc):
-                        raise
+                except ChunkingNotSupportedError:
                     for expanded in source_processor.iterate_converter_sources(
                         max_file_size=max_file_size
                     ):

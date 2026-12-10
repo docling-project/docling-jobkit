@@ -45,7 +45,11 @@ from docling.datamodel.vlm_engine_options import ApiVlmEngineOptions
 from docling.models.inference_engines.vlm.base import VlmEngineType
 
 from docling_jobkit.connectors.artifact_paths import hash_path_component
-from docling_jobkit.connectors.source_processor import DocumentChunk, SourceDocumentRef
+from docling_jobkit.connectors.source_processor import (
+    ChunkingNotSupportedError,
+    DocumentChunk,
+    SourceDocumentRef,
+)
 from docling_jobkit.convert import (
     extraction_manager,
     extraction_results,
@@ -874,6 +878,63 @@ def test_source_expansion_preserves_public_uri_and_original_index(monkeypatch):
         (0, "s3://in/b/same.pdf"),
         (1, "last.md"),
     ]
+
+
+@pytest.mark.parametrize(
+    "error, expected",
+    [
+        (ChunkingNotSupportedError("no chunks"), None),
+        (RuntimeError("listing failed"), RuntimeError),
+    ],
+)
+def test_source_expansion_falls_back_only_when_chunking_is_unsupported(
+    monkeypatch, error, expected
+):
+    class NoChunkProcessor:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            del args
+
+        def converter_headers(self):
+            return None
+
+        def iterate_document_chunks(self, chunk_size):
+            del chunk_size
+            raise error
+            yield
+
+        def iterate_converter_sources(self, *, max_file_size):
+            del max_file_size
+            yield DocumentStream(name="plugin.pdf", stream=BytesIO(b"x"))
+
+    monkeypatch.setattr(
+        source_expansion,
+        "get_source_processor",
+        lambda *args, **kwargs: NoChunkProcessor(),
+    )
+    task = Task(
+        task_id="t1",
+        task_type=TaskType.EXTRACT,
+        sources=[
+            S3SourceRequest(
+                endpoint="s3.example.com",
+                access_key="key",
+                secret_key="secret",
+                bucket="in",
+            )
+        ],
+        extract_spec=_target(),
+        extract_options=ExtractDocumentsOptions(),
+    )
+
+    if expected is not None:
+        with pytest.raises(expected, match="listing failed"):
+            expand_task_sources_with_identities(task)
+        return
+    _, identities, _ = expand_task_sources_with_identities(task)
+    assert [(i.source_index, i.source_uri) for i in identities] == [(0, "plugin.pdf")]
 
 
 @pytest.mark.asyncio
