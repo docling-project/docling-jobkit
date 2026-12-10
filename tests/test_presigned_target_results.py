@@ -326,7 +326,7 @@ def test_process_exportable_results_returns_azure_presigned_artifacts(
     sas_calls: list[dict[str, object]] = []
     monkeypatch.setattr(
         "docling_jobkit.connectors.azure_blob.helper.get_azure_blob_connection",
-        lambda _coords: (service_client, container_client),
+        lambda _coords, **_: (service_client, container_client),
     )
     monkeypatch.setattr(
         "docling_jobkit.connectors.azure_blob.upload_support.upload_azure_blob_file",
@@ -537,7 +537,7 @@ def test_process_exportable_results_returns_remote_target_result_for_azure_targe
     container_client = _FakeAzureContainerClient()
     monkeypatch.setattr(
         "docling_jobkit.connectors.azure_blob.helper.get_azure_blob_connection",
-        lambda _coords: (service_client, container_client),
+        lambda _coords, **_: (service_client, container_client),
     )
     monkeypatch.setattr(
         "docling_jobkit.connectors.azure_blob.upload_support.upload_azure_blob_file",
@@ -1019,3 +1019,52 @@ def test_process_exportable_results_tracks_partial_success_counts(
     assert task_result.num_succeeded == 1
     assert task_result.num_partially_succeeded == 1
     assert task_result.num_failed == 0
+
+
+def test_process_exportable_results_signs_azure_artifacts_with_delegation_key(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    service_client = _FakeAzureServiceClient()
+    service_client.get_user_delegation_key = lambda start, expiry: "delegation-key"  # type: ignore[attr-defined]
+    container_client = _FakeAzureContainerClient()
+    sas_calls: list[dict[str, object]] = []
+    monkeypatch.setattr(
+        "docling_jobkit.connectors.azure_blob.helper.get_azure_blob_connection",
+        lambda _coords, **_: (service_client, container_client),
+    )
+    monkeypatch.setattr(
+        "docling_jobkit.connectors.azure_blob.upload_support.upload_azure_blob_file",
+        lambda *args, **kwargs: None,
+    )
+    monkeypatch.setattr(
+        "azure.storage.blob.generate_blob_sas",
+        lambda **kwargs: sas_calls.append(kwargs) or "sig=test",
+    )
+    from docling_jobkit.connectors.azure_blob import sas as sas_module
+
+    sas_module._keys.clear()
+
+    task_result = process_exportable_results(
+        task=_make_task(),
+        exportable_documents=[_make_exportable_document()],
+        work_dir=tmp_path,
+        presigned_config=AzurePresignedConfig(
+            azure_coords=AzureBlobCoordinates.model_construct(
+                account_name="acct",
+                container="converted-docs",
+                connection_string=None,
+                blob_prefix="converted/",
+                max_num_elements=None,
+            ),
+            url_expiration=600,
+        ),
+    )
+
+    document = task_result.result.documents[0]  # type: ignore[union-attr]
+    assert len(sas_calls) == len(document.artifacts) == 2
+    for sas_call in sas_calls:
+        assert sas_call["user_delegation_key"] == "delegation-key"
+        assert sas_call["account_name"] == "acct"
+        assert "account_key" not in sas_call
+    sas_module._keys.clear()

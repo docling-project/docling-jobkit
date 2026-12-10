@@ -22,6 +22,9 @@ def _is_authentication_error(exc: BaseException) -> bool:
 
 
 class AzureBlobTargetProcessor(BaseTargetProcessor):
+    # Set only for operator-supplied coordinates. Request coordinates are untrusted.
+    _trusted_account = False
+
     def __init__(self, coords: AzureBlobCoordinates):
         super().__init__()
         self._coords = coords
@@ -41,7 +44,7 @@ class AzureBlobTargetProcessor(BaseTargetProcessor):
         )
 
         self._service_client, self._container_client = get_azure_blob_connection(
-            self._coords
+            self._coords, trusted_account=self._trusted_account
         )
 
     def _finalize(self):

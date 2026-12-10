@@ -82,6 +82,7 @@ gcloudstorage = [
     "google-cloud-storage>=2.10.0",
 ]
 azure = [
+    "azure-identity>=1.15.0",
     "azure-storage-blob>=12.19.0",
 ]
 opensearch = [

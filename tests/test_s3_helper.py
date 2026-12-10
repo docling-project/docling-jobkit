@@ -42,6 +42,30 @@ def test_get_s3_connection_omits_credentials_for_default_chain(
         assert "aws_secret_access_key" not in kwargs
 
 
+def test_get_s3_connection_real_coordinates_without_keys_use_default_chain(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    session = _recording_session(monkeypatch)
+    coords = S3Coordinates(
+        endpoint="s3.us-east-2.amazonaws.com",
+        region="us-east-2",
+        verify_ssl=True,
+        bucket="bucket-a",
+        key_prefix="",
+    )
+
+    assert coords.access_key is None
+    assert coords.secret_key is None
+
+    get_s3_connection(coords)
+
+    for call in (session.client.call_args, session.resource.call_args):
+        kwargs = _connection_kwargs(call)
+        assert "aws_access_key_id" not in kwargs
+        assert "aws_secret_access_key" not in kwargs
+        assert kwargs["region_name"] == "us-east-2"
+
+
 def test_get_s3_connection_passes_complete_explicit_credentials(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
