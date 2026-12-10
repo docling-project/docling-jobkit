@@ -38,6 +38,8 @@ from docling.pipeline.extraction_vlm_pipeline import ExtractionVlmPipeline
 _log = logging.getLogger(__name__)
 
 
+# Extraction fields are defined in parallel in DoclingConverterManagerConfig
+# (convert/manager.py); keep both in sync.
 class DocumentExtractionManagerConfig(BaseModel):
     artifacts_path: Optional[Path] = None
     options_cache_size: int = 2

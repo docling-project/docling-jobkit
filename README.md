@@ -78,8 +78,8 @@ See `dev/configs/run_local_folder_example.yaml` for a complete example.
 
 ### Extraction jobs
 
-Extraction execution uses the Ray orchestrator. Local/RQ workers do not execute
-extraction tasks. The task's `extract_spec` (an `ExtractionSpec`) says what to
+Extraction runs only on the Ray orchestrator. The Local and RQ orchestrators
+reject extraction tasks at enqueue. The task's `extract_spec` (an `ExtractionSpec`) says what to
 extract, `extract_options` (`ExtractDocumentsOptions`) is operational, and the
 task's `target` independently selects in-body results or JSON artifact storage.
 
@@ -114,13 +114,7 @@ In-body `ExtractionTaskResult.documents` and JSON artifacts share the
 absolute page or document scope, data, validation status and inference metadata.
 `raw_text` is kept only for failed items unless `extract_options.extraction_raw_text`
 is `always`. Artifact storage writes one `<stem>.extraction.json` file per document
-with the artifact type `extraction`. The runtime input/backend is never serialized. Unreleased bare-template
-and service `pages` shapes were replaced directly; the legacy SDK stays compatible.
-
-This branch requires the updated Docling extraction service contract. Downstream
-release metadata must raise the Docling minimum to the first published release
-containing that contract before release; source `PYTHONPATH` is only a development
-validation route. No local path dependency pin is needed.
+with the artifact type `extraction`.
 
 ## Get help and support
 

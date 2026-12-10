@@ -485,6 +485,8 @@ class DoclingConverterManagerConfig(BaseModel):
     )
 
     # === Extraction model gating (/extract endpoint) ===
+    # Defined in parallel in DocumentExtractionManagerConfig
+    # (convert/extraction_manager.py); keep both in sync.
     # Read by DocumentExtractionManager; the operator decides which extraction
     # model(s) a client may run against (mirrors the per-stage gates above).
     default_extraction_preset: str = Field(
