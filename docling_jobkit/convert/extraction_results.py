@@ -296,7 +296,9 @@ def process_extraction_results(
             items.append(item)
             processed_docs.append(
                 _build_processed_docs_item(
-                    callback_document, debug_error_details=debug_error_details
+                    callback_document,
+                    debug_error_details=debug_error_details,
+                    source=source.source_uri,
                 )
             )
             _maybe_emit_document_completed(
@@ -309,6 +311,7 @@ def process_extraction_results(
                 callback_mode=CallbackMode.FULL,
                 debug_error_details=debug_error_details,
                 model_usage=extraction_model_usage(result, model_name),
+                source=source.source_uri,
             )
 
     num_succeeded = sum(i.status == ConversionStatus.SUCCESS for i in items)

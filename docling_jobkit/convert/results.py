@@ -130,13 +130,14 @@ def _build_processed_docs_item(
     exportable_document: ExportableDocument,
     *,
     debug_error_details: bool,
+    source: str | None = None,
 ) -> ProcessedDocsItem:
     summary_error = render_public_error_list(
         exportable_document.errors,
         debug_enabled=debug_error_details,
     )
     return ProcessedDocsItem(
-        source=exportable_document.source_uri or str(exportable_document.file),
+        source=source or str(exportable_document.file),
         status=exportable_document.status,
         error=summary_error
         or (
@@ -197,6 +198,7 @@ def _maybe_emit_document_completed(
     callback_mode: CallbackMode,
     debug_error_details: bool,
     model_usage: list[ModelUsageItem] | None = None,
+    source: str | None = None,
 ) -> None:
     if not callback_invoker or not callbacks:
         return
@@ -204,6 +206,7 @@ def _maybe_emit_document_completed(
     processed_doc = _build_processed_docs_item(
         exportable_document,
         debug_error_details=debug_error_details,
+        source=source,
     )
     callback_invoker.invoke_callbacks_async(
         callbacks=callbacks,
@@ -213,6 +216,7 @@ def _maybe_emit_document_completed(
                 exportable_document,
                 error=processed_doc.error,
                 model_usage=model_usage,
+                source=source,
             ),
             total_processed=total_processed,
             total_docs=total_docs,
@@ -296,6 +300,7 @@ def _build_document_completed_item(
     *,
     error: str | None,
     model_usage: list[ModelUsageItem] | None = None,
+    source: str | None = None,
 ) -> DocumentCompletedItem:
     document_type: InputFormat | None = exportable_document.document_type
     num_pages: int | None = None
@@ -312,7 +317,7 @@ def _build_document_completed_item(
         num_pictures = len(exportable_document.document.pictures)
 
     return DocumentCompletedItem(
-        source=exportable_document.source_uri or str(exportable_document.file),
+        source=source or str(exportable_document.file),
         status=exportable_document.status,
         document_type=document_type,
         num_pages=num_pages,
