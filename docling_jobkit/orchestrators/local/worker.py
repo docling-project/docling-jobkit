@@ -4,7 +4,7 @@ import shutil
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from docling.datamodel.service.tasks import TaskType
+from docling.datamodel.service.tasks import TaskProcessingMeta, TaskType
 
 from docling_jobkit.convert.chunking import (
     DocumentChunkerManager,
@@ -132,6 +132,15 @@ class AsyncLocalWorker:
                 )
                 self.orchestrator._task_results[task_id] = task_result
                 task.sources = []
+                # With a zip target nothing else in the status response carries
+                # the per-document outcome, so report the counters here.
+                task.processing_meta = TaskProcessingMeta(
+                    num_docs=task_result.num_converted,
+                    num_processed=task_result.num_converted,
+                    num_succeeded=task_result.num_succeeded,
+                    num_partially_succeeded=task_result.num_partially_succeeded,
+                    num_failed=task_result.num_failed,
+                )
 
                 task.set_status(TaskStatus.SUCCESS)
                 _log.info(
