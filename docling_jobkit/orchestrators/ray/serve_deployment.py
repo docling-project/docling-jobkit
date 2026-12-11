@@ -289,7 +289,10 @@ def _to_exportable_documents_from_chunk(
 
 
 def _count_documents_for_task(
-    task: Task, *, allow_external_plugins: bool = False
+    task: Task,
+    *,
+    allow_external_plugins: bool = False,
+    allow_server_identity_for_tasks: bool = False,
 ) -> int | None:
     """Return the total document count for a single-source expandable task.
 
@@ -313,7 +316,9 @@ def _count_documents_for_task(
         if not isinstance(source, BaseModel):
             continue
         with get_source_processor(
-            source, allow_external_plugins=allow_external_plugins
+            source,
+            allow_external_plugins=allow_external_plugins,
+            allow_server_identity_for_tasks=allow_server_identity_for_tasks,
         ) as proc:
             n = proc.count_documents()
         if n is None:
@@ -733,6 +738,7 @@ def _finalize_slice_results(
     start_time: float,
     debug_error_details: bool,
     allow_external_plugins: bool,
+    allow_server_identity_for_tasks: bool,
     chunker_manager: Optional[DocumentChunkerManager] = None,
     chunking_options: Any = None,
 ) -> tuple[DoclingTaskResult, ConversionMetrics]:
@@ -758,6 +764,7 @@ def _finalize_slice_results(
         start_time=start_time,
         debug_error_details=debug_error_details,
         allow_external_plugins=allow_external_plugins,
+        allow_server_identity_for_tasks=allow_server_identity_for_tasks,
         chunker_manager=chunker_manager,
         chunking_options=chunking_options,
     )
@@ -1127,6 +1134,9 @@ class DoclingProcessorConverterDeployment:
                     allow_external_plugins=(
                         self.converter_manager_config.allow_external_plugins
                     ),
+                    allow_server_identity_for_tasks=(
+                        self.converter_manager_config.allow_server_identity_for_tasks
+                    ),
                     chunker_manager=self._get_chunker_manager(),
                     chunking_options=chunking_options,
                 )
@@ -1158,6 +1168,7 @@ class DoclingProcessorConverterDeployment:
             task,
             max_file_size=self.converter_manager_config.max_file_size,
             allow_external_plugins=self.converter_manager_config.allow_external_plugins,
+            allow_server_identity_for_tasks=self.converter_manager_config.allow_server_identity_for_tasks,
         )
         convert_opts = task.convert_options or ConvertDocumentsOptions()
         return list(
@@ -1186,6 +1197,7 @@ class DoclingProcessorConverterDeployment:
             request.chunk,
             max_file_size=self.converter_manager_config.max_file_size,
             allow_external_plugins=self.converter_manager_config.allow_external_plugins,
+            allow_server_identity_for_tasks=self.converter_manager_config.allow_server_identity_for_tasks,
         ) as (convert_sources, headers):
             return list(
                 self.cm.convert_documents(
@@ -1716,6 +1728,9 @@ class DoclingProcessorCoordinatorDeployment:
                                 allow_external_plugins=(
                                     self.converter_manager_config.allow_external_plugins
                                 ),
+                                allow_server_identity_for_tasks=(
+                                    self.converter_manager_config.allow_server_identity_for_tasks
+                                ),
                                 chunker_manager=self._get_chunker_manager(),
                                 chunking_options=self._resolve_chunking_options(
                                     convert_options
@@ -1758,6 +1773,9 @@ class DoclingProcessorCoordinatorDeployment:
                     task,
                     allow_external_plugins=(
                         self.converter_manager_config.allow_external_plugins
+                    ),
+                    allow_server_identity_for_tasks=(
+                        self.converter_manager_config.allow_server_identity_for_tasks
                     ),
                 )
             )
@@ -1847,6 +1865,9 @@ class DoclingProcessorCoordinatorDeployment:
                 source,
                 allow_external_plugins=(
                     self.converter_manager_config.allow_external_plugins
+                ),
+                allow_server_identity_for_tasks=(
+                    self.converter_manager_config.allow_server_identity_for_tasks
                 ),
             ) as source_processor:
                 source_doc_count = 0

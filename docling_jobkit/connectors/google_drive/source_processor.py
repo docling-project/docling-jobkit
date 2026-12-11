@@ -37,6 +37,13 @@ class GoogleDriveSourceProcessor(
         from googleapiclient.discovery import build  # noqa: F401
 
     @classmethod
+    def uses_server_identity(cls, config: BaseModel) -> bool:
+        # Both fields are paths on the server. ``token_path`` is also written.
+        return isinstance(config, GoogleDriveCoordinates) and bool(
+            config.token_path or config.credentials_path
+        )
+
+    @classmethod
     def get_config_types(cls) -> tuple[type[BaseModel], ...]:
         return (GoogleDriveSourceRequest,)
 

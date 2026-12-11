@@ -31,6 +31,13 @@ class SourceConnectorAuthenticationError(
         )
 
 
+def server_identity_message(kind: str) -> str:
+    return (
+        f"Connector {kind!r} requires explicit credentials in the request; use of "
+        "the server identity is not enabled."
+    )
+
+
 class SourceConnectorPolicyError(SourceConnectorError):
     def __init__(self, message: str, *, source_kind: str):
         super().__init__(message, source_kind=source_kind, retryable=False)

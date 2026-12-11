@@ -112,6 +112,7 @@ def _make_coordinator(
     assert deployment_cls is not None
     converter_manager_config = MagicMock()
     converter_manager_config.allow_external_plugins = False
+    converter_manager_config.allow_server_identity_for_tasks = False
     deployment = deployment_cls(
         converter_manager_config=converter_manager_config,
         config=config,
@@ -193,9 +194,13 @@ def _patch_source_processor(
                 yield DocumentChunk(source=self.source, refs=[ref], chunk_index=idx)
 
     def get_fake_source_processor(
-        source: object, *, allow_external_plugins: bool
+        source: object,
+        *,
+        allow_external_plugins: bool,
+        allow_server_identity_for_tasks: bool,
     ) -> FakeSourceProcessor:
         assert allow_external_plugins is False
+        assert allow_server_identity_for_tasks is False
         return FakeSourceProcessor(source)
 
     monkeypatch.setattr(

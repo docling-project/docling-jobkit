@@ -224,6 +224,13 @@ class DoclingConverterManagerConfig(BaseModel):
     options_cache_size: int = 2
     enable_remote_services: bool = False
     allow_external_plugins: bool = False
+    # Let task sources and targets without their own credentials use the identity of
+    # the process (default credential chain, workload identity, instance role) or
+    # credential files on the server. Any client can then act with that identity on
+    # every resource it can reach, and the client selects the endpoint. Enable this
+    # only when all clients are trusted with that access. It does not apply to
+    # presigned_config, which is operator configuration.
+    allow_server_identity_for_tasks: bool = False
 
     max_num_pages: int = sys.maxsize
     max_file_size: int = sys.maxsize
