@@ -9,7 +9,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any, Callable, Literal, Optional, Type, TypedDict, Union
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, SerializeAsAny, model_validator
 
 from docling.backend.docling_parse_backend import (
     DoclingParseDocumentBackend,
@@ -18,6 +18,7 @@ from docling.backend.docling_parse_backend import (
 from docling.backend.pdf_backend import PdfDocumentBackend
 from docling.backend.pypdfium2_backend import PyPdfiumDocumentBackend
 from docling.datamodel import vlm_model_specs
+from docling.datamodel.accelerator_options import AcceleratorOptions
 from docling.datamodel.backend_options import EpubBackendOptions, HTMLBackendOptions
 from docling.datamodel.base_models import DocumentStream, InputFormat
 from docling.datamodel.chart_extraction_options import ChartExtractionVlmEngineOptions
@@ -26,6 +27,7 @@ from docling.datamodel.picture_classification_options import (
     DocumentPictureClassifierOptions,
 )
 from docling.datamodel.pipeline_options import (
+    AsrPipelineOptions,
     CodeFormulaVlmOptions,
     OcrOptions,
     PdfBackend,
@@ -36,10 +38,12 @@ from docling.datamodel.pipeline_options import (
     ProcessingPipeline,
     TableFormerMode,
     TableStructureOptions,
+    VideoPipelineOptions,
     VlmConvertOptions,
     VlmPipelineOptions,
     normalize_pdf_backend,
 )
+from docling.datamodel.pipeline_options_asr_model import ApiAsrOptions, InlineAsrOptions
 from docling.datamodel.pipeline_options_vlm_model import ApiVlmOptions, InlineVlmOptions
 from docling.datamodel.service.chunking import (
     ChunkingOptionType,
@@ -56,6 +60,7 @@ from docling.datamodel.vlm_engine_options import (
     VllmVlmEngineOptions,
 )
 from docling.document_converter import (
+    AudioFormatOption,
     DocumentConverter,
     EpubFormatOption,
     ExcelFormatOption,
@@ -67,6 +72,7 @@ from docling.document_converter import (
     OdtFormatOption,
     PdfFormatOption,
     PowerpointFormatOption,
+    VideoFormatOption,
     WordFormatOption,
 )
 from docling.models.factories import (
@@ -338,6 +344,21 @@ class DoclingConverterManagerConfig(BaseModel):
         description="Whether users can specify custom chart extraction configurations.",
     )
 
+    # ASR Control (audio and video inputs)
+    default_asr_preset: str = Field(
+        default="default",
+        description=(
+            'Default ASR preset to use when user specifies "default". '
+            'It names a Docling ASR preset; "default" is Docling\'s default ASR '
+            "options. It is resolved at startup, so a wrong value stops the server "
+            "with an error."
+        ),
+    )
+    allowed_asr_presets: Optional[list[str]] = Field(
+        default=None,
+        description="List of allowed ASR preset IDs. None means all are allowed.",
+    )
+
     # === NEW: Kind Selection Control ===
 
     # Table Structure Control
@@ -547,6 +568,37 @@ def _hash_pdf_format_option(pdf_format_option: PdfFormatOption) -> bytes:
     return options_hash
 
 
+class ConverterOptions(BaseModel):
+    """Everything that defines a converter, hashed as the converter cache key.
+
+    ``asr_options`` set to None means the server's default ASR preset.
+    """
+
+    model_config = ConfigDict(arbitrary_types_allowed=True)
+
+    pdf_format_option: PdfFormatOption
+    asr_options: Optional[SerializeAsAny[Union[InlineAsrOptions, ApiAsrOptions]]] = None
+
+
+def _hash_converter_options(converter_options: ConverterOptions) -> bytes:
+    data: dict[str, Any] = {
+        "pdf_format_option": _hash_pdf_format_option(
+            converter_options.pdf_format_option
+        ).hex(),
+        "asr_options": None,
+    }
+    asr_options = converter_options.asr_options
+    if asr_options is not None:
+        # The subclass selects the ASR engine, so it is part of the key.
+        data["asr_options"] = {
+            "type": f"{asr_options.__class__.__module__}."
+            f"{asr_options.__class__.__qualname__}",
+            "options": asr_options.model_dump(mode="json"),
+        }
+    serialized_data = json.dumps(data, sort_keys=True)
+    return hashlib.sha1(serialized_data.encode(), usedforsecurity=False).digest()
+
+
 def _to_list_of_strings(input_value: Union[str, list[str]]) -> list[str]:
     def split_and_strip(value: str) -> list[str]:
         if re.search(r"[;,]", value):
@@ -582,7 +634,7 @@ class DoclingConverterManager:
             allow_external_plugins=self.config.allow_external_plugins
         )
 
-        self._options_map: dict[bytes, PdfFormatOption] = {}
+        self._options_map: dict[bytes, ConverterOptions] = {}
         self._get_converter_from_hash = self._create_converter_cache_from_hash(
             cache_size=self.config.options_cache_size
         )
@@ -592,6 +644,16 @@ class DoclingConverterManager:
         # Build preset registries
         self._build_preset_registries()
 
+        # Resolve the default ASR preset once, so a wrong configuration fails at
+        # startup instead of failing every conversion.
+        self._asr_device = AcceleratorOptions().device
+        try:
+            self._default_asr_options = self._resolve_asr_preset("default")
+        except (KeyError, ValueError) as exc:
+            raise ValueError(
+                f"Invalid default ASR preset '{self.config.default_asr_preset}': {exc}"
+            ) from exc
+
         # Build kind registries
         self._build_kind_registries()
 
@@ -600,7 +662,8 @@ class DoclingConverterManager:
     ) -> Callable[[bytes], DocumentConverter]:
         @lru_cache(maxsize=cache_size)
         def _get_converter_from_hash(options_hash: bytes) -> DocumentConverter:
-            pdf_format_option = self._options_map[options_hash]
+            converter_options = self._options_map[options_hash]
+            pdf_format_option = converter_options.pdf_format_option
             image_format_option: FormatOption = pdf_format_option
             if isinstance(pdf_format_option.pipeline_cls, type) and issubclass(
                 pdf_format_option.pipeline_cls, VlmPipeline
@@ -655,6 +718,26 @@ class DoclingConverterManager:
                     fetch_images=include_images,
                     enable_local_fetch=include_images,
                 ),
+            )
+            # Audio and video always get explicit options, so that they use the
+            # resolved ASR preset and the request's settings, including the
+            # artifacts_path holding pre-downloaded ASR model weights.
+            asr_options = converter_options.asr_options or self._default_asr_options
+            asr_settings: dict[str, Any] = {
+                "artifacts_path": office_pipeline_options.artifacts_path,
+                "enable_remote_services": office_pipeline_options.enable_remote_services,
+                "document_timeout": office_pipeline_options.document_timeout,
+                "accelerator_options": office_pipeline_options.accelerator_options,
+            }
+            format_options[InputFormat.AUDIO] = AudioFormatOption(
+                pipeline_options=AsrPipelineOptions(
+                    asr_options=asr_options, **asr_settings
+                )
+            )
+            format_options[InputFormat.VIDEO] = VideoFormatOption(
+                pipeline_options=VideoPipelineOptions(
+                    asr_options=asr_options, **asr_settings
+                )
             )
 
             return DocumentConverter(format_options=format_options)
@@ -837,6 +920,26 @@ class DoclingConverterManager:
                 "source": "custom",
                 "options": preset_options,
             }
+
+        # ASR Registry
+        self.asr_preset_registry: dict[str, DoclingPresetInfo] = {
+            "default": {
+                "source": "docling",
+                "preset_id": self.config.default_asr_preset,
+            }
+        }
+
+        # Add Docling built-in presets (if allowed)
+        if self.config.allowed_asr_presets is not None:
+            docling_asr_presets = self.config.allowed_asr_presets
+        else:
+            docling_asr_presets = InlineAsrOptions.list_preset_ids()
+        for preset_id in docling_asr_presets:
+            if preset_id != "default":
+                self.asr_preset_registry[preset_id] = {
+                    "source": "docling",
+                    "preset_id": preset_id,
+                }
 
         # Layout Registry
         self.layout_preset_registry: dict[str, LayoutPresetInfo] = {}
@@ -1506,6 +1609,40 @@ class DoclingConverterManager:
 
         return None
 
+    def _asr_options_from_preset(
+        self, preset_id: str
+    ) -> Union[InlineAsrOptions, ApiAsrOptions]:
+        """Get the options of a Docling built-in ASR preset for this device.
+
+        "default" is Docling's default ASR options.
+        """
+        if preset_id == "default":
+            return AsrPipelineOptions().asr_options
+        return InlineAsrOptions.from_preset(preset_id, device=self._asr_device)
+
+    def _resolve_asr_preset(
+        self, preset_id: str
+    ) -> Union[InlineAsrOptions, ApiAsrOptions]:
+        """Resolve an allowed ASR preset to its options."""
+        return self._get_options_from_preset(
+            preset_id,
+            self.asr_preset_registry,
+            "ASR",
+            None,
+            self._asr_options_from_preset,
+        )
+
+    def _parse_asr_options(
+        self, request: ConvertDocumentsOptions
+    ) -> Optional[Union[InlineAsrOptions, ApiAsrOptions]]:
+        """Parse the ASR preset of a request.
+
+        Returns None for the server's default ASR preset.
+        """
+        if request.asr_preset and request.asr_preset != "default":
+            return self._resolve_asr_preset(request.asr_preset)
+        return None
+
     def parse_chunking_options(
         self, request: ConvertDocumentsOptions
     ) -> ChunkingOptionType | None:
@@ -1892,10 +2029,23 @@ class DoclingConverterManager:
             force_full_page_ocr=request.force_ocr,
         )
 
-    def get_converter(self, pdf_format_option: PdfFormatOption) -> DocumentConverter:
+    def get_converter_options(
+        self, request: ConvertDocumentsOptions
+    ) -> ConverterOptions:
+        """Get everything that defines the converter for a request."""
+        return ConverterOptions(
+            pdf_format_option=self.get_pdf_pipeline_opts(request),
+            asr_options=self._parse_asr_options(request),
+        )
+
+    def get_converter(
+        self, options: Union[ConverterOptions, PdfFormatOption]
+    ) -> DocumentConverter:
+        if isinstance(options, PdfFormatOption):
+            options = ConverterOptions(pdf_format_option=options)
         with self._cache_lock:
-            options_hash = _hash_pdf_format_option(pdf_format_option)
-            self._options_map[options_hash] = pdf_format_option
+            options_hash = _hash_converter_options(options)
+            self._options_map[options_hash] = options
             converter = self._get_converter_from_hash(options_hash)
         return converter
 
@@ -2203,8 +2353,7 @@ class DoclingConverterManager:
         # owners classify it structurally instead of sniffing the error text.
         try:
             self.parse_chunking_options(options)
-            pdf_format_option = self.get_pdf_pipeline_opts(options)
-            converter = self.get_converter(pdf_format_option)
+            converter = self.get_converter(self.get_converter_options(options))
             with self._cache_lock:
                 converter.initialize_pipeline(format=InputFormat.PDF)
         except Exception as exc:
