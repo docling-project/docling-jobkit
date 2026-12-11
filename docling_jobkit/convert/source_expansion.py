@@ -14,6 +14,7 @@ def expand_task_sources(
     *,
     max_file_size: int | None = None,
     allow_external_plugins: bool = False,
+    allow_server_identity_for_tasks: bool = False,
 ) -> tuple[list[ConverterSource], Optional[dict[str, Any]]]:
     """Expand task sources into converter inputs and optional HTTP headers."""
     convert_sources: list[ConverterSource] = []
@@ -24,7 +25,9 @@ def expand_task_sources(
             convert_sources.append(source)
         elif isinstance(source, BaseModel):
             with get_source_processor(
-                source, allow_external_plugins=allow_external_plugins
+                source,
+                allow_external_plugins=allow_external_plugins,
+                allow_server_identity_for_tasks=allow_server_identity_for_tasks,
             ) as source_processor:
                 if headers is None:
                     headers = source_processor.converter_headers()

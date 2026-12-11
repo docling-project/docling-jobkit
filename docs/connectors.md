@@ -177,6 +177,40 @@ package. Pluggy imports installed entry-point modules before jobkit applies the
 and used, but it is not a sandbox: deployment operators must trust every installed
 Python plugin package.
 
+## Server identity is refused for task input
+
+Task coordinates come from a client. They are separate from the operator
+configuration, such as `presigned_config`. A source or target must therefore carry
+its own credentials. Without them, the connector would act with the identity of the
+server (default credential chain, workload identity, instance role, or credential
+files on the server), and `get_source_processor` and `get_target_processor` refuse
+it.
+
+The built-in connectors with such a fallback are `s3`, `google_cloud_storage`,
+`google_drive` (`credentials_path` and `token_path` are files on the server),
+`azure_blob`, `opensearch_doc`, and `opensearch_chunks` (`aws_iam` without static
+keys). The other built-in connectors always need their own credentials or use none.
+
+If your connector has such a fallback, override `uses_server_identity`:
+
+```python
+    @classmethod
+    def uses_server_identity(cls, config: BaseModel) -> bool:
+        return isinstance(config, MyConfig) and config.api_key is None
+```
+
+The operator can opt in with `allow_server_identity_for_tasks=True` on
+`DoclingConverterManagerConfig` (local and Ray) or on `RQOrchestratorConfig` (RQ).
+
+> **Security risk:** with the opt-in, each client can read and write everything that
+> the server identity can reach. This can include the managed artifacts of other
+> tenants. The client also selects the endpoint, so temporary session tokens can go
+> to a host that the client controls. Enable it only if you trust all clients with
+> that access, and give the identity the minimum permissions.
+
+The `docling-jobkit` CLI commands always permit the server identity, because the
+operator writes the job configuration. Managed presigned storage is not affected.
+
 ## Restricting targets per orchestrator
 
 An orchestrator can declare which target kinds it accepts via

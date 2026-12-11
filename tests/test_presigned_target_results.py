@@ -608,6 +608,7 @@ def test_process_exportable_results_returns_remote_target_result_for_gcs_target(
         task=task,
         exportable_documents=[_make_exportable_document()],
         work_dir=tmp_path,
+        allow_server_identity_for_tasks=True,
     )
 
     assert isinstance(task_result.result, RemoteTargetResult)

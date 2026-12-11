@@ -84,6 +84,19 @@ class BaseSourceProcessor(
         )
 
     @classmethod
+    def uses_server_identity(cls, config: BaseModel) -> bool:
+        """Whether ``config`` would authenticate with credentials of the server.
+
+        Return True when ``config`` carries no complete credentials of its own and
+        the connector would use the identity of the process (default credential
+        chain, workload identity, instance role) or credential files on the
+        server. Such configs are refused unless the operator opts in with
+        ``allow_server_identity_for_tasks``.
+        """
+        del config
+        return False
+
+    @classmethod
     def is_expandable(cls, config: BaseModel) -> bool:
         del config
         return True
