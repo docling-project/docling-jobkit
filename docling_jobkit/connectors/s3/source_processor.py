@@ -81,6 +81,8 @@ class S3SourceProcessor(BaseSourceProcessor[S3Coordinates, S3FileIdentifier]):
             Prefix=self._coords.key_prefix,
         ):
             for obj in page.get("Contents", []):
+                if obj["Key"].endswith("/"):
+                    continue  # folder-marker object, not a document
                 if max_num_elements is not None and yielded >= max_num_elements:
                     return
                 last_modified = obj.get("LastModified", None)
@@ -100,7 +102,9 @@ class S3SourceProcessor(BaseSourceProcessor[S3Coordinates, S3FileIdentifier]):
             Bucket=self._coords.bucket,
             Prefix=self._coords.key_prefix,
         ):
-            page_count = len(page.get("Contents", []))
+            page_count = sum(
+                1 for obj in page.get("Contents", []) if not obj["Key"].endswith("/")
+            )
             if max_num_elements is None:
                 total += page_count
                 continue
