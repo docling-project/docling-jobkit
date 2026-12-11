@@ -110,6 +110,24 @@ def single_document_zip_filename(
     return f"{stem}.zip"
 
 
+def _unique_stems(files: Sequence[PurePath]) -> list[str]:
+    """Return one output stem per file, adding ``_2``, ``_3``, ... to repeats.
+
+    Matching ignores case, since the zip can be extracted on a case-insensitive
+    file system.
+    """
+    used: set[str] = set()
+    stems: list[str] = []
+    for file in files:
+        stem, n = file.stem, 1
+        while stem.casefold() in used:
+            n += 1
+            stem = f"{file.stem}_{n}"
+        used.add(stem.casefold())
+        stems.append(stem)
+    return stems
+
+
 def _count_document_statuses(
     exportable_documents: list[ExportableDocument],
 ) -> tuple[int, int, int]:
@@ -327,6 +345,7 @@ def _build_document_completed_item(
 
 def _export_documents_as_files(
     exportable_documents: Iterable[ExportableDocument],
+    stems: list[str],
     output_dir: Path,
     export_json: bool,
     export_html: bool,
@@ -342,10 +361,11 @@ def _export_documents_as_files(
     success_count = 0
     failure_count = 0
 
-    for exportable_document in exportable_documents:
+    for exportable_document, stem in zip(exportable_documents, stems, strict=True):
         if _materialize_document_exports(
             exportable_document,
             output_dir,
+            doc_filename=stem,
             export_json=export_json,
             export_html=export_html,
             export_md=export_md,
@@ -1111,9 +1131,11 @@ def _process_exportable_results_internal(
     else:
         output_dir = work_dir / "output"
         output_dir.mkdir(parents=True, exist_ok=True)
+        stems = _unique_stems([doc.file for doc in finalized_documents])
 
         _export_documents_as_files(
             exportable_documents=finalized_documents,
+            stems=stems,
             output_dir=output_dir,
             export_json=export_json,
             export_html=export_html,
@@ -1130,16 +1152,16 @@ def _process_exportable_results_internal(
         # 5b: write {stem}.chunks.jsonl into output_dir before archiving so
         # it ends up inside the zip alongside the other format files.
         if chunks_in_formats and chunker_manager and chunking_options:
-            for exportable_document in finalized_documents:
+            for exportable_document, stem in zip(
+                finalized_documents, stems, strict=True
+            ):
                 if not _is_exportable_status(exportable_document.status):
                     continue
                 if exportable_document.document is None:
                     continue
                 write_chunks_jsonl(
                     exportable_document=exportable_document,
-                    chunks_path=(
-                        output_dir / f"{exportable_document.file.stem}.chunks.jsonl"
-                    ),
+                    chunks_path=output_dir / f"{stem}.chunks.jsonl",
                     chunker_manager=chunker_manager,
                     chunking_options=chunking_options,
                 )
