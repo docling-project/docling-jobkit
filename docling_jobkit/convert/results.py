@@ -269,7 +269,19 @@ def _export_document_as_content(
 
         # Create the different formats
         if export_json:
-            document.json_content = new_doc
+            if image_mode == ImageRefMode.PLACEHOLDER:
+                # JSON has no placeholder renderer, so image data must be
+                # stripped explicitly to avoid embedding base64 URIs.
+                json_doc = new_doc.model_copy(deep=True)
+                for picture in json_doc.pictures:
+                    picture.image = None
+                for table in json_doc.tables:
+                    table.image = None
+                for page in json_doc.pages.values():
+                    page.image = None
+                document.json_content = json_doc
+            else:
+                document.json_content = new_doc
         if export_html:
             document.html_content = new_doc.export_to_html(image_mode=image_mode)
         if export_txt:
