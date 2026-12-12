@@ -5,9 +5,17 @@ from io import BytesIO
 from pathlib import Path
 from unittest.mock import Mock
 
-from docling.datamodel.base_models import ConversionStatus
+import pytest
+
+from docling.datamodel.base_models import (
+    ConversionStatus,
+    DoclingComponentType,
+    ErrorItem,
+)
+from docling.datamodel.service.callbacks import CallbackSpec, ProgressUpdateProcessed
 from docling.datamodel.service.options import ConvertDocumentsOptions
 from docling.datamodel.service.targets import InBodyTarget, ZipTarget
+from docling_core.types.doc import DocItemLabel, DoclingDocument
 
 from docling_jobkit.convert.chunking import (
     DocumentChunkerManager,
@@ -15,6 +23,7 @@ from docling_jobkit.convert.chunking import (
     process_chunkable_results,
 )
 from docling_jobkit.datamodel.chunking import (
+    ChunkingExportOptions,
     HierarchicalChunkerOptions,
     HybridChunkerOptions,
 )
@@ -71,6 +80,72 @@ class TestDocumentChunker:
         assert options.use_markdown_tables is True
         assert options.merge_peers is False
         assert options.include_raw_text is True
+
+    @pytest.mark.parametrize("include_converted_doc", [False, True])
+    def test_chunk_partially_converted_document(
+        self, tmp_path: Path, include_converted_doc: bool
+    ) -> None:
+        document = DoclingDocument(name="damaged")
+        document.add_text(label=DocItemLabel.TEXT, text="Readable page")
+        error = ErrorItem(
+            component_type=DoclingComponentType.PIPELINE,
+            module_name="preprocess",
+            error_message="Page 2 failed to parse.",
+        )
+        partial = ExportableDocument(
+            file=Path("damaged.pdf"),
+            status=ConversionStatus.PARTIAL_SUCCESS,
+            document=document,
+            errors=[error],
+        )
+        complete = ExportableDocument(
+            file=Path("complete.pdf"),
+            status=ConversionStatus.SUCCESS,
+            document=document,
+        )
+        failed = ExportableDocument(
+            file=Path("failed.pdf"), status=ConversionStatus.FAILURE
+        )
+        task = Task(
+            task_id="mixed",
+            task_type=TaskType.CHUNK,
+            chunking_options=HierarchicalChunkerOptions(),
+            chunking_export_options=ChunkingExportOptions(
+                include_converted_doc=include_converted_doc
+            ),
+            targets=[InBodyTarget()],
+            callbacks=[CallbackSpec(url="https://example.invalid/hook")],
+        )
+        invoker = Mock()
+        outcome = process_chunkable_results(
+            task=task,
+            exportable_documents=[partial, complete, failed],
+            work_dir=tmp_path,
+            callback_invoker=invoker,
+            expected_doc_count=3,
+        )
+
+        result = outcome.result
+        assert isinstance(result, ChunkedDocumentResult)
+        assert [(chunk.filename, chunk.text) for chunk in result.chunks] == [
+            ("damaged.pdf", "Readable page"),
+            ("complete.pdf", "Readable page"),
+        ]
+        assert result.documents[0].status == ConversionStatus.PARTIAL_SUCCESS
+        assert result.documents[0].errors == [error]
+        assert (
+            result.documents[0].document.json_content is not None
+        ) == include_converted_doc
+        assert outcome.num_converted == 3
+        summary = invoker.invoke_callbacks_async.call_args.kwargs["progress"]
+        assert isinstance(summary, ProgressUpdateProcessed)
+        assert summary.num_processed == 3
+        assert summary.docs[0].status == ConversionStatus.PARTIAL_SUCCESS
+        assert summary.docs[0].error == error.error_message
+        for counts in (outcome, summary):
+            assert counts.num_succeeded == 1
+            assert counts.num_partially_succeeded == 1
+            assert counts.num_failed == 1
 
     def test_chunk_conversion_result_failure(self):
         """Test chunking with failed conversion result."""
@@ -234,19 +309,19 @@ class TestChunkedDocumentResponse:
         assert data["documents"][0]["content"]["filename"] == "doc1.pdf"
         assert data["chunking_info"] == {"chunker": "hybrid"}
 
-    def test_chunk_conversion_result_zip_target(self):
+    @pytest.mark.parametrize("include_converted_doc", [False, True])
+    @pytest.mark.parametrize(
+        "status", [ConversionStatus.SUCCESS, ConversionStatus.PARTIAL_SUCCESS]
+    )
+    def test_chunk_conversion_result_zip_target(
+        self, tmp_path: Path, status: ConversionStatus, include_converted_doc: bool
+    ) -> None:
         """Test chunking with zip target exports chunks into the archive."""
-        exportable_document = ExportableDocument.model_construct(
-            file=Path("test.pdf"),
-            document_hash=None,
-            status=ConversionStatus.SUCCESS,
-            errors=[],
-            timings={},
-            document=Mock(),
-            page_range=None,
-            slice_index=None,
+        document = DoclingDocument(name="test")
+        document.add_text(label=DocItemLabel.TEXT, text="Readable page")
+        exportable_document = ExportableDocument(
+            file=Path("test.pdf"), status=status, document=document
         )
-        exportable_document.document.pages = [Mock()]
 
         chunk_manager = Mock(spec=DocumentChunkerManager)
         chunk_manager.chunk_document.return_value = [
@@ -266,12 +341,13 @@ class TestChunkedDocumentResponse:
             ),
         ]
 
-        workdir = tempfile.mkdtemp()
-
         task = Task(
             task_id="abc",
             task_type=TaskType.CHUNK,
             chunking_options=HybridChunkerOptions(),
+            chunking_export_options=ChunkingExportOptions(
+                include_converted_doc=include_converted_doc
+            ),
             target=ZipTarget(),
             convert_options=ConvertDocumentsOptions(),
         )
@@ -279,7 +355,7 @@ class TestChunkedDocumentResponse:
         task_result = process_chunkable_results(
             task=task,
             exportable_documents=[exportable_document],
-            work_dir=Path(workdir),
+            work_dir=tmp_path,
             chunker_manager=chunk_manager,
         )
 
@@ -295,3 +371,7 @@ class TestChunkedDocumentResponse:
             assert result_data["chunks"][1]["text"] == "chunk 1"
             assert len(result_data["documents"]) == 1
             assert result_data["documents"][0]["content"]["filename"] == "test.pdf"
+            assert result_data["documents"][0]["status"] == status.value
+            if include_converted_doc:
+                content = result_data["documents"][0]["content"]["json_content"]
+                assert content["texts"][0]["text"] == "Readable page"
