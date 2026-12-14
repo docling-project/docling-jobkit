@@ -109,7 +109,9 @@ def _process_source(
     batch_results: list[BatchResult] = []
 
     with get_source_processor(
-        source, allow_external_plugins=allow_external_plugins
+        source,
+        allow_external_plugins=allow_external_plugins,
+        allow_server_identity_for_tasks=True,
     ) as source_processor:
         # Check if source supports chunking
         try:
@@ -330,7 +332,11 @@ def process_batch(
         # Every configured target is opened here so a batch fans out to all of
         # them, the same way the local CLI and the orchestrators do.
         target_processors = [
-            get_target_processor(t, allow_external_plugins=allow_external_plugins)
+            get_target_processor(
+                t,
+                allow_external_plugins=allow_external_plugins,
+                allow_server_identity_for_tasks=True,
+            )
             for t in targets
         ]
         result_processor = ResultsProcessor(
@@ -346,6 +352,8 @@ def process_batch(
             chunk,
             max_file_size=manager.config.max_file_size,
             allow_external_plugins=allow_external_plugins,
+            # The operator wrote this job config, so it is trusted.
+            allow_server_identity_for_tasks=True,
         ) as (sources, headers):
             for item in result_processor.process_documents(
                 manager.convert_documents(

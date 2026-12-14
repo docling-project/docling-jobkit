@@ -155,7 +155,7 @@ def _make_coordinator(
     # short-circuit that so the test never touches connector I/O.
     monkeypatch.setattr(
         "docling_jobkit.orchestrators.ray.serve_deployment._count_documents_for_task",
-        lambda task, allow_external_plugins=False: len(task.sources),
+        lambda task, **_kwargs: len(task.sources),
     )
     deployment_cls = getattr(
         DoclingProcessorCoordinatorDeployment, "func_or_class", None
@@ -163,6 +163,7 @@ def _make_coordinator(
     assert deployment_cls is not None
     converter_manager_config = MagicMock()
     converter_manager_config.allow_external_plugins = False
+    converter_manager_config.allow_server_identity_for_tasks = False
     deployment = deployment_cls(
         converter_manager_config=converter_manager_config,
         config=config,
@@ -583,6 +584,7 @@ async def test_target_write_error_in_build_task_result_returns_converter_failure
     )
     converter_manager_config = MagicMock()
     converter_manager_config.allow_external_plugins = False
+    converter_manager_config.allow_server_identity_for_tasks = False
     converter_cls = getattr(DoclingProcessorConverterDeployment, "func_or_class", None)
     assert converter_cls is not None
 

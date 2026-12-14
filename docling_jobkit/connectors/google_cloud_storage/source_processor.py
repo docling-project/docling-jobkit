@@ -53,6 +53,13 @@ class GoogleCloudStorageSourceProcessor(
         from google.cloud import storage  # noqa: F401
 
     @classmethod
+    def uses_server_identity(cls, config: BaseModel) -> bool:
+        return (
+            isinstance(config, GoogleCloudStorageCoordinates)
+            and config.service_account_key is None
+        )
+
+    @classmethod
     def get_config_types(cls) -> tuple[type[BaseModel], ...]:
         return (GoogleCloudStorageSourceRequest,)
 

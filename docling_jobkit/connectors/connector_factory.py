@@ -137,6 +137,13 @@ class BaseConnectorFactory(Generic[P], metaclass=ABCMeta):
             raise RuntimeError(self._err_msg_on_class_not_found(config))
         return cls(config, **kwargs)  # type: ignore[call-arg]
 
+    def uses_server_identity(self, config: BaseModel) -> bool:
+        """Whether ``config`` would authenticate with credentials of the server."""
+        cls = self._classes.get(type(config))
+        if cls is None:
+            raise RuntimeError(self._err_msg_on_class_not_found(config))
+        return cls.uses_server_identity(config)
+
     def build_discriminated_union(self):
         """Build a pydantic discriminated union of the registered config types.
 

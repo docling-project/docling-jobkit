@@ -790,6 +790,7 @@ def _process_remote_exportable_results(
     md_compact_tables: bool,
     start_time: float,
     allow_external_plugins: bool,
+    allow_server_identity_for_tasks: bool,
     chunker_manager: Optional["DocumentChunkerManager"] = None,
     chunking_options: Optional[BaseChunkerOptions] = None,
 ) -> _ProcessedExportResults:
@@ -824,6 +825,7 @@ def _process_remote_exportable_results(
         with get_target_processor(
             first_target,  # type: ignore[arg-type]
             allow_external_plugins=allow_external_plugins,
+            allow_server_identity_for_tasks=allow_server_identity_for_tasks,
             presigned_config=presigned_config,
             task=task,
         ) as base_target_processor:
@@ -905,7 +907,9 @@ def _process_remote_exportable_results(
             processors = [
                 stack.enter_context(
                     get_target_processor(
-                        t, allow_external_plugins=allow_external_plugins
+                        t,
+                        allow_external_plugins=allow_external_plugins,
+                        allow_server_identity_for_tasks=allow_server_identity_for_tasks,
                     )
                 )
                 for t in all_targets
@@ -992,6 +996,7 @@ def _process_exportable_results_internal(
     start_time: Optional[float] = None,
     callback_mode: CallbackMode = CallbackMode.FULL,
     allow_external_plugins: bool = False,
+    allow_server_identity_for_tasks: bool = False,
     chunker_manager: Optional["DocumentChunkerManager"] = None,
     chunking_options: Optional[BaseChunkerOptions] = None,
 ) -> _ProcessedExportResults:
@@ -1054,6 +1059,7 @@ def _process_exportable_results_internal(
             md_compact_tables=conversion_options.md_compact_tables,
             start_time=start_time,
             allow_external_plugins=allow_external_plugins,
+            allow_server_identity_for_tasks=allow_server_identity_for_tasks,
             chunker_manager=chunker_manager,
             chunking_options=chunking_options,
         )
@@ -1163,6 +1169,7 @@ def _process_exportable_results_internal(
             with get_target_processor(
                 first_target,  # type: ignore[arg-type]
                 allow_external_plugins=allow_external_plugins,
+                allow_server_identity_for_tasks=allow_server_identity_for_tasks,
             ) as target_processor:
                 target_processor.upload_archive(file_path)
             task_result = RemoteTargetResult()
@@ -1216,6 +1223,7 @@ def process_exportable_results(
     start_time: Optional[float] = None,
     callback_mode: CallbackMode = CallbackMode.FULL,
     allow_external_plugins: bool = False,
+    allow_server_identity_for_tasks: bool = False,
     chunker_manager: Optional["DocumentChunkerManager"] = None,
     chunking_options: Optional[BaseChunkerOptions] = None,
 ) -> DoclingTaskResult:
@@ -1230,6 +1238,7 @@ def process_exportable_results(
         start_time=start_time,
         callback_mode=callback_mode,
         allow_external_plugins=allow_external_plugins,
+        allow_server_identity_for_tasks=allow_server_identity_for_tasks,
         chunker_manager=chunker_manager,
         chunking_options=chunking_options,
     )

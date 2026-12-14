@@ -54,6 +54,13 @@ class S3SourceProcessor(BaseSourceProcessor[S3Coordinates, S3FileIdentifier]):
         import boto3  # noqa: F401
 
     @classmethod
+    def uses_server_identity(cls, config: BaseModel) -> bool:
+        # Empty keys are not credentials either.
+        return isinstance(config, S3Coordinates) and not (
+            config.access_key and config.secret_key
+        )
+
+    @classmethod
     def get_config_types(cls) -> tuple[type[BaseModel], ...]:
         return (S3SourceRequest,)
 

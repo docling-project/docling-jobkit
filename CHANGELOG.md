@@ -1,3 +1,13 @@
+## [v3.10.1](https://github.com/docling-project/docling-jobkit/releases/tag/v3.10.1) - 2026-12-10
+
+### Fix
+
+* Apply the private-address check to jobkit's own HTTP source requests ([#295](https://github.com/docling-project/docling-jobkit/issues/295)) ([`52157b8`](https://github.com/docling-project/docling-jobkit/commit/52157b8c7df8f5c3bfbf1c32ff7f496953e3ad62))
+
+### Documentation
+
+* Add AGENTS.md with guidance for AI coding agents ([#301](https://github.com/docling-project/docling-jobkit/issues/301)) ([`a4e41eb`](https://github.com/docling-project/docling-jobkit/commit/a4e41eb2187bd022db6def3ec7c545b54e264570))
+
 ## [v3.10.0](https://github.com/docling-project/docling-jobkit/releases/tag/v3.10.0) - 2026-11-23
 
 ### Feature

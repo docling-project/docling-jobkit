@@ -31,6 +31,10 @@ class AzureBlobTargetProcessor(BaseTargetProcessor):
         from azure.storage.blob import BlobServiceClient  # noqa: F401
 
     @classmethod
+    def uses_server_identity(cls, config: BaseModel) -> bool:
+        return isinstance(config, AzureBlobCoordinates) and not config.connection_string
+
+    @classmethod
     def get_config_types(cls) -> tuple[type[BaseModel], ...]:
         return (AzureBlobTarget,)
 

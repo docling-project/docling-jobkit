@@ -94,7 +94,11 @@ def convert(
     target_configs = config.targets if config.targets is not None else [config.target]
 
     target_processors = [
-        get_target_processor(t, allow_external_plugins=allow_external_plugins)
+        get_target_processor(
+            t,
+            allow_external_plugins=allow_external_plugins,
+            allow_server_identity_for_tasks=True,
+        )
         for t in target_configs
     ]
 
@@ -108,7 +112,9 @@ def convert(
     )
     for source in config.sources:
         with get_source_processor(
-            source, allow_external_plugins=allow_external_plugins
+            source,
+            allow_external_plugins=allow_external_plugins,
+            allow_server_identity_for_tasks=True,
         ) as source_processor:
             for item in result_processor.process_documents(
                 manager.convert_documents(

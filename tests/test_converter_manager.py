@@ -2,14 +2,17 @@
 
 import pytest
 
+from docling.datamodel.base_models import InputFormat
 from docling.datamodel.chart_extraction_options import ChartExtractionVlmEngineOptions
 from docling.datamodel.picture_classification_options import (
     DocumentPictureClassifierOptions,
 )
 from docling.datamodel.pipeline_options import (
+    AsrPipelineOptions,
     CodeFormulaVlmOptions,
     PictureDescriptionVlmEngineOptions,
 )
+from docling.datamodel.pipeline_options_asr_model import InlineAsrOptions
 from docling.pipeline.vlm_pipeline import VlmPipeline
 
 from docling_jobkit.convert.manager import (
@@ -1043,6 +1046,109 @@ class TestChartExtraction:
         assert isinstance(
             pipeline_opts.chart_extraction_options, ChartExtractionVlmEngineOptions
         )
+
+
+def _audio_asr_options(manager: DoclingConverterManager, request) -> object:
+    converter = manager.get_converter(manager.get_converter_options(request))
+    return converter.format_to_options[InputFormat.AUDIO].pipeline_options.asr_options
+
+
+class TestAsrPresets:
+    """ASR presets: server-side registry, request selection and the cache key."""
+
+    def test_default_preset_is_docling_default(self):
+        """Without configuration, "default" is Docling's default ASR options."""
+        manager = DoclingConverterManager(DoclingConverterManagerConfig())
+
+        assert manager.asr_preset_registry["default"]["source"] == "docling"
+        assert manager._default_asr_options == AsrPipelineOptions().asr_options
+        assert manager._parse_asr_options(ConvertDocumentsOptions()) is None
+
+    def test_registry_has_the_docling_presets(self):
+        manager = DoclingConverterManager(DoclingConverterManagerConfig())
+
+        assert set(manager.asr_preset_registry) == {
+            "default",
+            *InlineAsrOptions.list_preset_ids(),
+        }
+
+    def test_default_preset_names_a_docling_preset(self):
+        manager = DoclingConverterManager(
+            DoclingConverterManagerConfig(default_asr_preset="whisper_turbo")
+        )
+
+        assert manager._default_asr_options == InlineAsrOptions.from_preset(
+            "whisper_turbo", device=manager._asr_device
+        )
+
+    def test_disallowed_preset_rejected(self):
+        manager = DoclingConverterManager(
+            DoclingConverterManagerConfig(allowed_asr_presets=[])
+        )
+
+        with pytest.raises(ValueError, match="not allowed"):
+            manager._resolve_asr_preset("whisper_large")
+
+    @pytest.mark.parametrize(
+        "config",
+        [
+            {"default_asr_preset": "no_such_preset"},
+            {"default_asr_preset": "whisper_tiny_transformers"},
+            {"default_asr_preset": "no_such_preset", "allowed_asr_presets": []},
+        ],
+    )
+    def test_wrong_default_preset_fails_at_startup(self, config):
+        """A wrong default ASR preset stops the manager from being built. The
+        engine-specific CLI names are not service presets.
+        """
+        with pytest.raises(ValueError, match="Invalid default ASR preset"):
+            DoclingConverterManager(DoclingConverterManagerConfig(**config))
+
+    def test_request_selects_docling_preset(self):
+        manager = DoclingConverterManager(DoclingConverterManagerConfig())
+
+        options = _audio_asr_options(
+            manager, ConvertDocumentsOptions(asr_preset="whisper_turbo")
+        )
+
+        assert options == InlineAsrOptions.from_preset(
+            "whisper_turbo", device=manager._asr_device
+        )
+
+    def test_request_engine_specific_name_rejected(self):
+        manager = DoclingConverterManager(DoclingConverterManagerConfig())
+
+        with pytest.raises(ValueError, match="not allowed"):
+            manager.get_converter_options(
+                ConvertDocumentsOptions(asr_preset="whisper_tiny_transformers")
+            )
+
+    def test_request_preset_outside_allow_list_rejected(self):
+        manager = DoclingConverterManager(
+            DoclingConverterManagerConfig(allowed_asr_presets=["whisper_tiny"])
+        )
+
+        with pytest.raises(ValueError, match="not allowed"):
+            manager.get_converter_options(
+                ConvertDocumentsOptions(asr_preset="whisper_turbo")
+            )
+
+    def test_asr_options_are_part_of_the_converter_cache_key(self):
+        manager = DoclingConverterManager(DoclingConverterManagerConfig())
+
+        def converter(**fields):
+            return manager.get_converter(
+                manager.get_converter_options(ConvertDocumentsOptions(**fields))
+            )
+
+        default = converter()
+        assert converter() is default
+        assert converter(asr_preset="default") is default
+        turbo = converter(asr_preset="whisper_turbo")
+        assert turbo is not default
+        assert converter(asr_preset="whisper_turbo") is turbo
+        small = converter(asr_preset="whisper_small")
+        assert small is not default and small is not turbo
 
 
 class TestConvertDocumentsSetupFailureTagging:
