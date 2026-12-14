@@ -1013,6 +1013,10 @@ class DoclingConverterManager:
                 "source": "custom",
                 "options": preset_options,
             }
+        if self.config.default_layout_preset in self.config.custom_layout_presets:
+            self.layout_preset_registry["default"] = self.layout_preset_registry[
+                self.config.default_layout_preset
+            ]
 
         # Picture Classification Registry
         self.picture_classification_preset_registry: dict[
@@ -1963,6 +1967,13 @@ class DoclingConverterManager:
 
     def _parse_ocr_options(self, request: ConvertDocumentsOptions) -> OcrOptions:
         """Parse OCR options - preset OR custom config."""
+        if (
+            not {"ocr_preset", "ocr_engine"} & request.model_fields_set
+            and not request.ocr_custom_config
+        ):
+            request = request.model_copy(
+                update={"ocr_preset": self.config.default_ocr_preset}
+            )
 
         # Option 1: Preset (recommended, includes deprecated ocr_engine via validator)
         # "auto" is the default sentinel — if ocr_custom_config is also set, defer to Option 2.
@@ -2168,7 +2179,14 @@ class DoclingConverterManager:
                 )
 
         # Set picture area threshold (common to both approaches)
-        if pipeline_options.picture_description_options is not None:
+        if (
+            pipeline_options.picture_description_options is not None
+            and "picture_description_area_threshold" in request.model_fields_set
+            and request.picture_description_area_threshold is not None
+        ):
+            pipeline_options.picture_description_options = (
+                pipeline_options.picture_description_options.model_copy()
+            )
             pipeline_options.picture_description_options.picture_area_threshold = (
                 request.picture_description_area_threshold
             )
@@ -2323,7 +2341,14 @@ class DoclingConverterManager:
                 )
 
         # Set picture area threshold (common to both approaches)
-        if pipeline_options.picture_description_options is not None:
+        if (
+            pipeline_options.picture_description_options is not None
+            and "picture_description_area_threshold" in request.model_fields_set
+            and request.picture_description_area_threshold is not None
+        ):
+            pipeline_options.picture_description_options = (
+                pipeline_options.picture_description_options.model_copy()
+            )
             pipeline_options.picture_description_options.picture_area_threshold = (
                 request.picture_description_area_threshold
             )
