@@ -2235,6 +2235,7 @@ class DoclingConverterManager:
             artifacts_path=artifacts_path,
             document_timeout=request.document_timeout,
             enable_remote_services=self.config.enable_remote_services,
+            allow_external_plugins=self.config.allow_external_plugins,
         )
 
         # === NEW ENGINE-BASED APPROACH ===
@@ -2292,6 +2293,14 @@ class DoclingConverterManager:
         # Picture classification and description (common to both approaches)
         pipeline_options.do_picture_classification = request.do_picture_classification
         pipeline_options.do_picture_description = request.do_picture_description
+        pipeline_options.do_chart_extraction = request.do_chart_extraction
+        picture_classification_options = self._parse_picture_classification_options(
+            request
+        )
+        if picture_classification_options is not None:
+            pipeline_options.picture_classification_options = (
+                picture_classification_options
+            )
 
         # Explicit image-generation control, consistent with the standard pipeline.
         # (VlmPipelineOptions defaults generate_page_images=True, which would
@@ -2327,6 +2336,10 @@ class DoclingConverterManager:
             pipeline_options.picture_description_options.picture_area_threshold = (
                 request.picture_description_area_threshold
             )
+
+        chart_options = self._parse_chart_extraction_options(request)
+        if chart_options is not None:
+            pipeline_options.chart_extraction_options = chart_options
 
         # Note: VlmPipelineOptions does not support code_formula_options
         # Code/formula enrichment is only available in the standard PDF pipeline
