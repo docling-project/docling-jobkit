@@ -7,6 +7,7 @@ from rq import Queue
 
 from docling.datamodel.service.requests import HttpSourceRequest
 from docling.datamodel.service.targets import InBodyTarget
+from docling.datamodel.service.tasks import TaskType
 
 from docling_jobkit.orchestrators.rq.orchestrator import (
     RQOrchestrator,
@@ -121,3 +122,14 @@ class TestJobTimeoutOnEnqueue:
             orchestrator._rq_job_function, **captured["kwargs"]
         )
         assert enqueue_args.timeout == job_timeout
+
+
+@pytest.mark.asyncio
+async def test_enqueue_rejects_extraction_before_redis():
+    # No Redis runs here: the gate must reject before any queue access.
+    orchestrator = RQOrchestrator(config=RQOrchestratorConfig())
+    with pytest.raises(NotImplementedError, match="Ray engine"):
+        await orchestrator.enqueue(
+            sources=[HttpSourceRequest(url="https://example.com/doc.pdf")],
+            task_type=TaskType.EXTRACT,
+        )
