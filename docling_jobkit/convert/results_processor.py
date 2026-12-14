@@ -427,7 +427,7 @@ class ResultsProcessor:
         )
 
         pd_df = pd.json_normalize(result_table)
-        pd_df = pd_dataframe._append(pd_df)
+        pd_df = pd.concat([pd_dataframe, pd_df])
 
         return pd_df
 
