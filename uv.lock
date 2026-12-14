@@ -2008,7 +2008,7 @@ requires-dist = [
     { name = "office365-rest-python-client", marker = "python_full_version >= '3.11' and extra == 'sharepoint'", specifier = ">=2.6.2" },
     { name = "office365-rest-python-client", marker = "python_full_version < '3.11' and extra == 'sharepoint'", specifier = ">=2.6.2,<3.0.0" },
     { name = "opensearch-py", marker = "extra == 'opensearch'", specifier = ">=2.8.0,<3" },
-    { name = "pandas", specifier = "~=2.2" },
+    { name = "pandas", specifier = ">=2.2,<4" },
     { name = "psutil", marker = "extra == 'ray'", specifier = ">=6.0.0" },
     { name = "pydantic", specifier = "~=2.10" },
     { name = "pydantic-settings", specifier = "~=2.4" },
