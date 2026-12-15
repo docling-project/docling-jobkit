@@ -11,6 +11,7 @@ from typing import Any, Callable, ContextManager, Optional, Union
 import msgpack
 import redis as sync_redis
 from rq import SimpleWorker, get_current_job
+from rq.timeouts import JobTimeoutException
 
 from docling.datamodel.base_models import DocumentStream
 from docling.datamodel.service.sources import FileSource
@@ -260,6 +261,9 @@ def _run_docling_task(
                     callback_invoker=callback_invoker,
                     debug_error_details=orchestrator_config.debug_error_details,
                     allow_external_plugins=orchestrator_config.allow_external_plugins,
+                    # The job timeout applies to the full job, not to one
+                    # document: it must reach RQ and fail the job.
+                    task_wide_exceptions=(JobTimeoutException,),
                 )
         else:
             processed_results = _run_conversion(
