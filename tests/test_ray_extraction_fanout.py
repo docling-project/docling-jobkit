@@ -118,25 +118,18 @@ class _Extractor:
     def resolve_extraction_model(self, options):
         return SimpleNamespace(model_spec=SimpleNamespace(name="model"))
 
-    def extract_documents(self, *, sources, extraction_spec, options, headers):
-        results = []
-        for source in sources:
-            self.calls[source.name] += 1
-            if source.name.endswith(".pdf") and source.name[0].isdigit():
-                self.storage.held -= 1
-            results.append(
-                SimpleNamespace(
-                    input=SimpleNamespace(file=PurePath(source.name), format=None),
-                    status=ConversionStatus.SUCCESS,
-                    errors=[],
-                    items=[
-                        ExtractionItem(
-                            scope=DocumentScope(), extracted_data={"n": source.name}
-                        )
-                    ],
-                )
-            )
-        return results
+    def extract_document(self, source, extraction_spec, options, headers):
+        self.calls[source.name] += 1
+        if source.name.endswith(".pdf") and source.name[0].isdigit():
+            self.storage.held -= 1
+        return SimpleNamespace(
+            input=SimpleNamespace(file=PurePath(source.name), format=None),
+            status=ConversionStatus.SUCCESS,
+            errors=[],
+            items=[
+                ExtractionItem(scope=DocumentScope(), extracted_data={"n": source.name})
+            ],
+        )
 
 
 def _deployments(monkeypatch, tmp_path, storage, **config_overrides):

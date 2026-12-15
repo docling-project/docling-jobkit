@@ -953,9 +953,9 @@ async def test_ray_extraction_emits_full_nonterminal_callback_sequence(
             recorded.append(kwargs["progress"])
 
     class FakeExtractionManager:
-        def extract_documents(self, **kwargs):
-            del kwargs
-            return [_facade_result("doc.pdf", ConversionStatus.SUCCESS, [])]
+        def extract_document(self, *args):
+            del args
+            return _facade_result("doc.pdf", ConversionStatus.SUCCESS, [])
 
         def resolve_extraction_model(self, options):
             del options

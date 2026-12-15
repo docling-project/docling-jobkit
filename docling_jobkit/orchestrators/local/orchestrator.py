@@ -21,6 +21,10 @@ from docling.datamodel.service.tasks import TaskType
 
 from docling_jobkit.config.target_config import PresignedConfig
 from docling_jobkit.convert.chunking import DocumentChunkerManager
+from docling_jobkit.convert.extraction_manager import (
+    DocumentExtractionManager,
+    DocumentExtractionManagerConfig,
+)
 from docling_jobkit.convert.manager import DoclingConverterManager
 from docling_jobkit.datamodel.chunking import ChunkingExportOptions
 from docling_jobkit.datamodel.result import DoclingTaskResult
@@ -56,6 +60,12 @@ class LocalOrchestrator(BaseOrchestrator):
         self.cm = converter_manager
         self.chunker_manager = DocumentChunkerManager()
         self.worker_cms: list[DoclingConverterManager] = []
+        self.ecm = DocumentExtractionManager(
+            DocumentExtractionManagerConfig.from_converter_config(
+                converter_manager.config
+            )
+        )
+        self.worker_ecms: list[DocumentExtractionManager] = []
         self._task_results: dict[str, DoclingTaskResult] = {}
         self._background_tasks: set[asyncio.Task] = set()
         self.scratch_dir = self.config.scratch_dir or Path(
@@ -79,8 +89,6 @@ class LocalOrchestrator(BaseOrchestrator):
         target_document_version: str | None = None,
         target_extraction_version: str | None = None,
     ) -> Task:
-        if task_type == TaskType.EXTRACT:
-            raise NotImplementedError("Extraction tasks run only on the Ray engine.")
         if options is not None and convert_options is None:
             convert_options = options
             warnings.warn(
@@ -180,6 +188,9 @@ class LocalOrchestrator(BaseOrchestrator):
         self.chunker_manager.clear_cache()
         for cm in self.worker_cms:
             cm.clear_cache()
+        self.ecm.clear_cache()
+        for ecm in self.worker_ecms:
+            ecm.clear_cache()
         gc.collect()
 
     async def check_connection(self):

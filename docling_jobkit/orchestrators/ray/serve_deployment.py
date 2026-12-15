@@ -64,6 +64,9 @@ from docling_jobkit.convert.chunking import (
     DocumentChunkerManager,
     process_chunkable_results,
 )
+from docling_jobkit.convert.extraction_execution import (
+    source_filename as _source_filename,
+)
 from docling_jobkit.convert.extraction_manager import (
     DocumentExtractionManager,
     DocumentExtractionManagerConfig,
@@ -377,12 +380,6 @@ def _validate_no_s3_source_in_passthrough(task: Task) -> None:
             "S3Coordinates sources must not reach the passthrough path; "
             "routing should have directed this task to the S3 fan-out handler."
         )
-
-
-def _source_filename(source: ConverterSource) -> str:
-    if isinstance(source, DocumentStream):
-        return source.name
-    return str(source).split("?", 1)[0].rstrip("/").rsplit("/", 1)[-1] or "document"
 
 
 def _rewound(source: ConverterSource) -> ConverterSource:
@@ -1337,39 +1334,16 @@ class DoclingProcessorConverterDeployment:
         headers: Optional[dict[str, Any]],
     ) -> DocumentExtractionResult:
         """Fetch and extract one document. Its bytes are dropped on return."""
-        results = list(
-            self._get_extraction_manager().extract_documents(
-                sources=[fetch()],
-                extraction_spec=extract_spec,
-                options=extract_options,
-                headers=headers,
-            )
+        return self._get_extraction_manager().extract_document(
+            fetch(), extract_spec, extract_options, headers
         )
-        if len(results) != 1:
-            raise RuntimeError("Extraction did not return exactly one result.")
-        return results[0]
 
     def _get_extraction_manager(self) -> DocumentExtractionManager:
         manager = self.ecm
         if manager is None:
-            config = self.converter_manager_config
             manager = DocumentExtractionManager(
-                DocumentExtractionManagerConfig(
-                    artifacts_path=config.artifacts_path,
-                    options_cache_size=config.options_cache_size,
-                    enable_remote_services=config.enable_remote_services,
-                    allow_external_plugins=config.allow_external_plugins,
-                    max_num_pages=config.max_num_pages,
-                    max_file_size=config.max_file_size,
-                    default_extraction_preset=config.default_extraction_preset,
-                    allowed_extraction_presets=config.allowed_extraction_presets,
-                    custom_extraction_presets=config.custom_extraction_presets,
-                    allow_custom_extraction_config=config.allow_custom_extraction_config,
-                    allowed_extraction_engines=config.allowed_extraction_engines,
-                    allowed_formats=config.allowed_extraction_formats,
-                    strip_extraction_schema_annotations=(
-                        config.strip_extraction_schema_annotations
-                    ),
+                DocumentExtractionManagerConfig.from_converter_config(
+                    self.converter_manager_config
                 )
             )
             self.ecm = manager
