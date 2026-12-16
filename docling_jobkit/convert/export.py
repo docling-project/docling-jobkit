@@ -24,7 +24,7 @@ from typing import TYPE_CHECKING
 from docling.datamodel.base_models import OutputFormat
 from docling.datamodel.document import ConversionStatus
 from docling.datamodel.service.chunking import BaseChunkerOptions
-from docling_core.types.doc import DoclingDocument, ImageRefMode
+from docling_core.types.doc import DoclingDocument, FormattingFallbackMode, ImageRefMode
 
 from docling_jobkit.connectors.artifact_paths import ArtifactType
 from docling_jobkit.connectors.target_processor import BaseTargetProcessor
@@ -244,6 +244,7 @@ def _materialize_document_exports(
     image_export_mode: ImageRefMode,
     md_page_break_placeholder: str,
     md_compact_tables: bool,
+    md_formatting_fallback_mode: FormattingFallbackMode,
     bundle_resources: bool,
 ) -> list[_ExportedArtifactFile]:
     """Write the requested export formats to ``output_dir`` and return their files.
@@ -328,6 +329,7 @@ def _materialize_document_exports(
             image_mode=image_export_mode,
             page_break_placeholder=md_page_break_placeholder or None,
             compact_tables=md_compact_tables,
+            formatting_fallback_mode=md_formatting_fallback_mode,
         )
         generated.append(
             _ExportedArtifactFile(
@@ -424,6 +426,7 @@ def _upload_exportable_document(
     image_export_mode: ImageRefMode,
     md_page_break_placeholder: str,
     md_compact_tables: bool,
+    md_formatting_fallback_mode: FormattingFallbackMode,
     target_filename_fn: Callable[[str], str],
     bundle_resources: bool = True,
 ) -> list[_ExportedArtifactFile]:
@@ -447,6 +450,7 @@ def _upload_exportable_document(
         image_export_mode=image_export_mode,
         md_page_break_placeholder=md_page_break_placeholder,
         md_compact_tables=md_compact_tables,
+        md_formatting_fallback_mode=md_formatting_fallback_mode,
         bundle_resources=bundle_resources,
     )
     _upload_materialized_artifacts(
@@ -504,6 +508,7 @@ def export_documents_to_target(
     image_export_mode: ImageRefMode,
     md_page_break_placeholder: str,
     md_compact_tables: bool = False,
+    md_formatting_fallback_mode: FormattingFallbackMode = FormattingFallbackMode.NONE,
     target_filename_fn: Callable[[ExportableDocument, str], str],
     bundle_resources: bool = True,
     on_document_uploaded: Callable[[ExportableDocument], None] | None = None,
@@ -546,6 +551,7 @@ def export_documents_to_target(
                 image_export_mode=image_export_mode,
                 md_page_break_placeholder=md_page_break_placeholder,
                 md_compact_tables=md_compact_tables,
+                md_formatting_fallback_mode=md_formatting_fallback_mode,
                 target_filename_fn=_document_target_filename,
                 bundle_resources=bundle_resources,
             )

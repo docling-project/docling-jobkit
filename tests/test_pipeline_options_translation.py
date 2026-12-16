@@ -174,3 +174,29 @@ class TestHeadingHierarchyTranslation:
 
         assert pipeline_opts.heading_hierarchy_options.enabled is True
         assert pipeline_opts.generate_parsed_pages is False
+
+
+class TestScriptPositionTranslation:
+    @pytest.fixture
+    def manager(self):
+        return DoclingConverterManager(DoclingConverterManagerConfig())
+
+    def _pipeline_opts(self, manager, enabled=None):
+        payload = dict(PAYLOAD)
+        payload.pop("layout_custom_config")
+        payload.pop("table_structure_custom_config")
+        payload.pop("ocr_custom_config")
+        if enabled is not None:
+            payload["do_pdf_script_position"] = enabled
+        options = ConvertDocumentsOptions.model_validate(payload)
+        return manager.get_pdf_pipeline_opts(options).pipeline_options
+
+    def test_disabled_by_default(self, manager):
+        pipeline_opts = self._pipeline_opts(manager)
+
+        assert pipeline_opts.script_position_options.enabled is False
+
+    def test_toggle_enables_recovery(self, manager):
+        pipeline_opts = self._pipeline_opts(manager, enabled=True)
+
+        assert pipeline_opts.script_position_options.enabled is True

@@ -22,7 +22,7 @@ from docling.datamodel.service.callbacks import (
 )
 from docling.datamodel.service.chunking import BaseChunkerOptions
 from docling.datamodel.service.targets import InBodyTarget
-from docling_core.types.doc import ImageRefMode
+from docling_core.types.doc import FormattingFallbackMode, ImageRefMode
 
 from docling_jobkit.config.target_config import PresignedConfig
 from docling_jobkit.connectors.artifact_paths import (
@@ -262,6 +262,7 @@ def _export_document_as_content(
     image_mode: ImageRefMode,
     md_page_break_placeholder: str,
     md_compact_tables: bool,
+    md_formatting_fallback_mode: FormattingFallbackMode,
     artifacts_dir: Path,
 ) -> ExportDocumentResponse:
     document = ExportDocumentResponse(filename=exportable_document.file.name)
@@ -286,6 +287,7 @@ def _export_document_as_content(
                 image_mode=image_mode,
                 page_break_placeholder=md_page_break_placeholder or None,
                 compact_tables=md_compact_tables,
+                formatting_fallback_mode=md_formatting_fallback_mode,
             )
         if export_doctags:
             document.doctags_content = new_doc.export_to_doctags()
@@ -348,6 +350,7 @@ def _export_documents_as_files(
     image_export_mode: ImageRefMode,
     md_page_break_placeholder: str,
     md_compact_tables: bool,
+    md_formatting_fallback_mode: FormattingFallbackMode,
 ):
     success_count = 0
     failure_count = 0
@@ -366,6 +369,7 @@ def _export_documents_as_files(
             image_export_mode=image_export_mode,
             md_page_break_placeholder=md_page_break_placeholder,
             md_compact_tables=md_compact_tables,
+            md_formatting_fallback_mode=md_formatting_fallback_mode,
             bundle_resources=False,
         ):
             success_count += 1
@@ -431,6 +435,7 @@ def _upload_document_as_presigned_artifact(
     image_export_mode: ImageRefMode,
     md_page_break_placeholder: str,
     md_compact_tables: bool,
+    md_formatting_fallback_mode: FormattingFallbackMode,
     chunker_manager: Optional["DocumentChunkerManager"] = None,
     chunking_options: Optional[BaseChunkerOptions] = None,
 ) -> DocumentArtifactItem:
@@ -449,6 +454,7 @@ def _upload_document_as_presigned_artifact(
         image_export_mode=image_export_mode,
         md_page_break_placeholder=md_page_break_placeholder,
         md_compact_tables=md_compact_tables,
+        md_formatting_fallback_mode=md_formatting_fallback_mode,
         bundle_resources=True,
     ):
         target_processor.upload_artifact_file(
@@ -557,6 +563,7 @@ def _fan_out_document_to_processors(
     image_export_mode: ImageRefMode,
     md_page_break_placeholder: str,
     md_compact_tables: bool,
+    md_formatting_fallback_mode: FormattingFallbackMode,
 ) -> None:
     """Materialize one document's exports **once** and route them to every target.
 
@@ -591,6 +598,7 @@ def _fan_out_document_to_processors(
         image_export_mode=image_export_mode,
         md_page_break_placeholder=md_page_break_placeholder,
         md_compact_tables=md_compact_tables,
+        md_formatting_fallback_mode=md_formatting_fallback_mode,
         bundle_resources=True,
     )
     if not artifacts:
@@ -788,6 +796,7 @@ def _process_remote_exportable_results(
     image_export_mode: ImageRefMode,
     md_page_break_placeholder: str,
     md_compact_tables: bool,
+    md_formatting_fallback_mode: FormattingFallbackMode,
     start_time: float,
     allow_external_plugins: bool,
     allow_server_identity_for_tasks: bool,
@@ -856,6 +865,7 @@ def _process_remote_exportable_results(
                         image_export_mode=image_export_mode,
                         md_page_break_placeholder=md_page_break_placeholder,
                         md_compact_tables=md_compact_tables,
+                        md_formatting_fallback_mode=md_formatting_fallback_mode,
                         chunker_manager=chunker_manager if chunk_active else None,
                         chunking_options=chunking_options if chunk_active else None,
                     )
@@ -934,6 +944,7 @@ def _process_remote_exportable_results(
                     image_export_mode=image_export_mode,
                     md_page_break_placeholder=md_page_break_placeholder,
                     md_compact_tables=md_compact_tables,
+                    md_formatting_fallback_mode=md_formatting_fallback_mode,
                 )
 
             processed_docs, num_succeeded, num_partially_succeeded, num_failed = (
@@ -1057,6 +1068,7 @@ def _process_exportable_results_internal(
             image_export_mode=conversion_options.image_export_mode,
             md_page_break_placeholder=conversion_options.md_page_break_placeholder,
             md_compact_tables=conversion_options.md_compact_tables,
+            md_formatting_fallback_mode=conversion_options.md_formatting_fallback_mode,
             start_time=start_time,
             allow_external_plugins=allow_external_plugins,
             allow_server_identity_for_tasks=allow_server_identity_for_tasks,
@@ -1104,6 +1116,7 @@ def _process_exportable_results_internal(
             image_mode=conversion_options.image_export_mode,
             md_page_break_placeholder=conversion_options.md_page_break_placeholder,
             md_compact_tables=conversion_options.md_compact_tables,
+            md_formatting_fallback_mode=conversion_options.md_formatting_fallback_mode,
             artifacts_dir=work_dir / "artifacts",
         )
         if chunks_in_formats:
@@ -1135,6 +1148,7 @@ def _process_exportable_results_internal(
             image_export_mode=conversion_options.image_export_mode,
             md_page_break_placeholder=conversion_options.md_page_break_placeholder,
             md_compact_tables=conversion_options.md_compact_tables,
+            md_formatting_fallback_mode=conversion_options.md_formatting_fallback_mode,
         )
 
         # 5b: write {stem}.chunks.jsonl into output_dir before archiving so

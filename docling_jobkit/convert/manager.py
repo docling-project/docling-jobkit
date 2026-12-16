@@ -37,6 +37,7 @@ from docling.datamodel.pipeline_options import (
     PictureDescriptionVlmEngineOptions,
     PictureDescriptionVlmOptions,
     ProcessingPipeline,
+    ScriptPositionOptions,
     TableFormerMode,
     TableStructureOptions,
     VideoPipelineOptions,
@@ -2199,6 +2200,10 @@ class DoclingConverterManager:
             and request.pdf_heading_hierarchy_options.use_style
         ):
             pipeline_options.generate_parsed_pages = True
+
+        pipeline_options.script_position_options = ScriptPositionOptions(
+            enabled=request.do_pdf_script_position
+        )
 
         # Forward the definition of the following attributes, if they are not none
         for attr in (

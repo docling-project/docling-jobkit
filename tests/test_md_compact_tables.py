@@ -9,7 +9,7 @@ to the widest cell in it, so one long cell multiplies by every row of the table.
 from pathlib import Path, PurePath
 
 from docling.datamodel.base_models import ConversionStatus
-from docling_core.types.doc import ImageRefMode
+from docling_core.types.doc import FormattingFallbackMode, ImageRefMode
 from docling_core.types.doc.document import DoclingDocument, TableCell, TableData
 
 from docling_jobkit.convert.export import _materialize_document_exports
@@ -67,6 +67,7 @@ def _export_content(md_compact_tables: bool) -> str:
         image_mode=ImageRefMode.PLACEHOLDER,
         md_page_break_placeholder="",
         md_compact_tables=md_compact_tables,
+        md_formatting_fallback_mode=FormattingFallbackMode.NONE,
         artifacts_dir=Path("artifacts"),
     )
     assert response.md_content is not None
@@ -103,6 +104,7 @@ def test_markdown_file_honors_compact_tables(tmp_path: Path):
             image_export_mode=ImageRefMode.PLACEHOLDER,
             md_page_break_placeholder="",
             md_compact_tables=compact,
+            md_formatting_fallback_mode=FormattingFallbackMode.NONE,
             bundle_resources=False,
         )
         assert len(artifacts) == 1
