@@ -78,8 +78,9 @@ See `dev/configs/run_local_folder_example.yaml` for a complete example.
 
 ### Extraction jobs
 
-Extraction runs only on the Ray orchestrator. The Local and RQ orchestrators
-reject extraction tasks at enqueue. The task's `extract_spec` (an `ExtractionSpec`) says what to
+Extraction runs on the Local, RQ and Ray orchestrators, with the same result
+format and target handling. The Local and RQ workers extract the documents of a
+task one at a time; the Ray engine splits a task by source. The task's `extract_spec` (an `ExtractionSpec`) says what to
 extract, `extract_options` (`ExtractDocumentsOptions`) is operational, and the
 task's `target` independently selects in-body results or JSON artifact storage.
 

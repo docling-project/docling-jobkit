@@ -15,7 +15,7 @@ import threading
 from collections.abc import Iterable
 from functools import lru_cache
 from pathlib import Path
-from typing import Optional, Union
+from typing import TYPE_CHECKING, Any, Optional, Union
 
 from pydantic import BaseModel, Field
 
@@ -34,6 +34,9 @@ from docling.document_extractor import (
 )
 from docling.models.inference_engines.vlm.base import VlmEngineType
 from docling.pipeline.extraction_vlm_pipeline import ExtractionVlmPipeline
+
+if TYPE_CHECKING:
+    from docling_jobkit.convert.manager import DoclingConverterManagerConfig
 
 _log = logging.getLogger(__name__)
 
@@ -66,6 +69,29 @@ class DocumentExtractionManagerConfig(BaseModel):
     # prompts. The validation still uses the full schema.
     strip_extraction_schema_annotations: bool = False
 
+    @classmethod
+    def from_converter_config(
+        cls, config: "DoclingConverterManagerConfig"
+    ) -> "DocumentExtractionManagerConfig":
+        """Extraction config that shares the converter limits, plugins and artifacts."""
+        return cls(
+            artifacts_path=config.artifacts_path,
+            options_cache_size=config.options_cache_size,
+            enable_remote_services=config.enable_remote_services,
+            allow_external_plugins=config.allow_external_plugins,
+            max_num_pages=config.max_num_pages,
+            max_file_size=config.max_file_size,
+            default_extraction_preset=config.default_extraction_preset,
+            allowed_extraction_presets=config.allowed_extraction_presets,
+            custom_extraction_presets=config.custom_extraction_presets,
+            allow_custom_extraction_config=config.allow_custom_extraction_config,
+            allowed_extraction_engines=config.allowed_extraction_engines,
+            allowed_formats=config.allowed_extraction_formats,
+            strip_extraction_schema_annotations=(
+                config.strip_extraction_schema_annotations
+            ),
+        )
+
 
 class DocumentExtractionManager:
     def __init__(self, config: DocumentExtractionManagerConfig):
@@ -93,6 +119,10 @@ class DocumentExtractionManager:
             )
 
         return _get_extractor
+
+    def clear_cache(self) -> None:
+        with self._cache_lock:
+            self._get_extractor.cache_clear()
 
     def _resolve_preset(self, preset_id: str) -> ExtractionVlmOptions:
         """Resolve a preset id through docling's registry, allow-list first."""
@@ -199,3 +229,23 @@ class DocumentExtractionManager:
             headers=headers,
             raises_on_error=False,
         )
+
+    def extract_document(
+        self,
+        source: Union[Path, str, DocumentStream],
+        extraction_spec: ExtractionSpec,
+        options: ExtractDocumentsOptions,
+        headers: Optional[dict[str, Any]] = None,
+    ) -> DocumentExtractionResult:
+        """Extract one document and return its single result."""
+        results = list(
+            self.extract_documents(
+                sources=[source],
+                extraction_spec=extraction_spec,
+                options=options,
+                headers=headers,
+            )
+        )
+        if len(results) != 1:
+            raise RuntimeError("Extraction did not return exactly one result.")
+        return results[0]

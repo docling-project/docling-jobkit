@@ -10,6 +10,8 @@ from docling_jobkit.convert.chunking import (
     DocumentChunkerManager,
     process_chunkable_results,
 )
+from docling_jobkit.convert.extraction_execution import run_extraction_task
+from docling_jobkit.convert.extraction_manager import DocumentExtractionManager
 from docling_jobkit.convert.manager import DoclingConverterManager
 from docling_jobkit.convert.results import process_exportable_results
 from docling_jobkit.convert.source_expansion import expand_task_sources
@@ -45,9 +47,12 @@ class AsyncLocalWorker:
         _log.debug(f"Starting loop for worker {self.worker_id}")
         if self.use_shared_manager:
             cm = self.orchestrator.cm
+            ecm = self.orchestrator.ecm
         else:
             cm = DoclingConverterManager(self.orchestrator.cm.config)
             self.orchestrator.worker_cms.append(cm)
+            ecm = DocumentExtractionManager(self.orchestrator.ecm.config)
+            self.orchestrator.worker_ecms.append(ecm)
         while True:
             task_id: str = await self.orchestrator.task_queue.get()
             self.orchestrator.queue_list.remove(task_id)
@@ -72,6 +77,14 @@ class AsyncLocalWorker:
 
                 # Define a callback function to send progress updates to the client.
                 def run_task() -> DoclingTaskResult:
+                    if task.task_type == TaskType.EXTRACT:
+                        return run_extraction_task(
+                            task,
+                            ecm,
+                            presigned_config=self.orchestrator.config.presigned_config,
+                            callback_invoker=callback_invoker,
+                            allow_external_plugins=cm.config.allow_external_plugins,
+                        )
                     convert_sources, headers = expand_task_sources(
                         task,
                         max_file_size=cm.config.max_file_size,
