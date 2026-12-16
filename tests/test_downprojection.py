@@ -9,7 +9,7 @@ from pydantic import ValidationError
 from docling.datamodel.base_models import ConversionStatus, InputFormat
 from docling.datamodel.document import ConversionResult, InputDocument, _DummyBackend
 from docling.datamodel.service.targets import InBodyTarget
-from docling_core.types.doc import ImageRefMode
+from docling_core.types.doc import FormattingFallbackMode, ImageRefMode
 from docling_core.types.doc.document import DoclingDocument
 from docling_core.types.doc.labels import DocItemLabel
 
@@ -100,6 +100,7 @@ def test_json_file_export_is_projected(tmp_path: Path) -> None:
         image_export_mode=ImageRefMode.PLACEHOLDER,
         md_page_break_placeholder="",
         md_compact_tables=False,
+        md_formatting_fallback_mode=FormattingFallbackMode.NONE,
         bundle_resources=False,
     )
 

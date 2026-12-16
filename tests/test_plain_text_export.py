@@ -1,7 +1,12 @@
 from pathlib import Path, PurePath
 
 from docling.datamodel.base_models import ConversionStatus
-from docling_core.types.doc import DocItemLabel, DoclingDocument, ImageRefMode
+from docling_core.types.doc import (
+    DocItemLabel,
+    DoclingDocument,
+    FormattingFallbackMode,
+    ImageRefMode,
+)
 
 from docling_jobkit.convert.export import _materialize_document_exports
 from docling_jobkit.convert.results import _export_document_as_content
@@ -32,6 +37,7 @@ def test_text_content_uses_plain_text_serializer():
         image_mode=ImageRefMode.PLACEHOLDER,
         md_page_break_placeholder="",
         md_compact_tables=False,
+        md_formatting_fallback_mode=FormattingFallbackMode.NONE,
         artifacts_dir=Path("artifacts"),
     )
 
@@ -52,6 +58,7 @@ def test_text_artifact_uses_plain_text_serializer(tmp_path: Path):
         image_export_mode=ImageRefMode.PLACEHOLDER,
         md_page_break_placeholder="",
         md_compact_tables=False,
+        md_formatting_fallback_mode=FormattingFallbackMode.NONE,
         bundle_resources=False,
     )
 
