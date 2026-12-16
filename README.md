@@ -12,7 +12,7 @@ The `docling-jobkit-multiproc` CLI enables parallel batch processing of document
 #### Usage
 
 ```bash
-# Basic usage with default settings (batch_size=10, num_processes=CPU count)
+# Basic usage with default settings (batch_size=10, num_processes=CPU count, at most 4)
 docling-jobkit-multiproc config.yaml
 
 # Custom batch size and number of processes
@@ -44,7 +44,7 @@ The configuration file format is the same as `docling-jobkit-local`. See example
 #### CLI Options
 
 - `--batch-size, -b`: Number of documents to process in each batch (default: 10)
-- `--num-processes, -n`: Number of parallel processes (default: CPU count)
+- `--num-processes, -n`: Number of parallel processes (default: the CPU count, at most 4)
 - `--artifacts-path`: Path to model artifacts directory
 - `--enable-remote-services`: Enable models connecting to remote services
 - `--allow-external-plugins`: Enable loading modules from third-party plugins
