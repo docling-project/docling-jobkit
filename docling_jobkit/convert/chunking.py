@@ -44,8 +44,10 @@ from docling_core.transforms.serializer.markdown import (
 )
 from docling_core.types.doc.document import DoclingDocument, ImageRefMode
 
+from docling_jobkit.convert.export import _is_exportable_status
 from docling_jobkit.convert.results import (
     _build_document_completed_item,
+    _build_processed_docs_item,
     _export_document_as_content,
     single_document_zip_filename,
 )
@@ -278,11 +280,7 @@ def _export_document_for_chunking(
     document = ExportDocumentResponse(filename=exportable_document.file.name)
 
     if (
-        exportable_document.status
-        in (
-            ConversionStatus.SUCCESS,
-            ConversionStatus.PARTIAL_SUCCESS,
-        )
+        _is_exportable_status(exportable_document.status)
         and exportable_document.document is not None
     ):
         artifacts_dir = output_dir / "artifacts"
@@ -384,6 +382,7 @@ def process_chunkable_results(
     chunks_by_document: dict[str, list[ChunkedDocumentResultItem]] = {}
     documents: list[DocumentResultItem] = []
     num_succeeded = 0
+    num_partially_succeeded = 0
     num_failed = 0
     docs: list[ProcessedDocsItem] = []
 
@@ -407,7 +406,7 @@ def process_chunkable_results(
         errors = exportable_document.errors
         filename = exportable_document.file.name
         if (
-            exportable_document.status == ConversionStatus.SUCCESS
+            _is_exportable_status(exportable_document.status)
             and exportable_document.document is not None
         ):
             try:
@@ -420,7 +419,10 @@ def process_chunkable_results(
                 )
                 chunks.extend(document_chunks)
                 chunks_by_document[filename] = document_chunks
-                num_succeeded += 1
+                if exportable_document.status == ConversionStatus.PARTIAL_SUCCESS:
+                    num_partially_succeeded += 1
+                else:
+                    num_succeeded += 1
             except Exception as e:
                 _log.exception(
                     f"Document chunking failed for {exportable_document.file}: {e}",
@@ -441,20 +443,9 @@ def process_chunkable_results(
             _log.warning(f"Document {exportable_document.file} failed to convert.")
             num_failed += 1
 
-        summary_error = render_public_error_list(
-            errors,
-            debug_enabled=debug_error_details,
-        )
         docs.append(
-            ProcessedDocsItem(
-                source=str(exportable_document.file),
-                status=exportable_document.status,
-                error=summary_error
-                or (
-                    "Unknown error"
-                    if exportable_document.status != ConversionStatus.SUCCESS
-                    else None
-                ),
+            _build_processed_docs_item(
+                exportable_document, debug_error_details=debug_error_details
             )
         )
 
@@ -516,7 +507,7 @@ def process_chunkable_results(
         )
 
         documents.append(doc_result)
-    num_total = num_succeeded + num_failed
+    num_total = len(docs)
     # Task-level wall clock elapsed time across the whole request.
     processing_time = time.monotonic() - start_time
     _log.info(
@@ -529,9 +520,9 @@ def process_chunkable_results(
             callbacks=task.callbacks,
             task_id=task.task_id,
             progress=ProgressUpdateProcessed(
-                num_processed=len(docs),
+                num_processed=num_total,
                 num_succeeded=num_succeeded,
-                num_partially_succeeded=0,
+                num_partially_succeeded=num_partially_succeeded,
                 num_failed=num_failed,
                 docs=docs,
             ),
@@ -587,7 +578,7 @@ def process_chunkable_results(
         result=task_result,
         processing_time=processing_time,
         num_succeeded=num_succeeded,
-        num_partially_succeeded=0,
+        num_partially_succeeded=num_partially_succeeded,
         num_failed=num_failed,
         num_converted=num_total,
     )
