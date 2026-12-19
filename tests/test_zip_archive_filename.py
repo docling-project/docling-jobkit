@@ -1,3 +1,5 @@
+import io
+import zipfile
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -81,6 +83,63 @@ def test_convert_zip_unnamed_for_multiple_documents(tmp_path: Path):
 def test_convert_zip_unnamed_when_one_of_two_documents_fails(tmp_path: Path):
     result = _convert_zip(tmp_path, [_converted("a.pdf"), _failed("b.pdf")])
     assert result.filename is None
+
+
+def _converted_with_text(name: str, text: str) -> ExportableDocument:
+    document = _converted(name)
+    document.document.add_text(label="text", text=text)
+    return document
+
+
+def _zip_texts(result: ZipArchiveResult) -> dict[str, str]:
+    with zipfile.ZipFile(io.BytesIO(result.content)) as archive:
+        return {n: archive.read(n).decode().strip() for n in archive.namelist()}
+
+
+@pytest.mark.parametrize(
+    ("sources", "expected"),
+    [
+        (["report.md", "report.html"], ["report.md", "report_2.md"]),
+        (["report.pdf", "report.pdf"], ["report.md", "report_2.md"]),
+        (["Report.pdf", "report.pdf"], ["Report.md", "report_2.md"]),
+        (
+            ["report.pdf", "report.html", "report_2.pdf"],
+            ["report.md", "report_2.md", "report_2_2.md"],
+        ),
+    ],
+)
+def test_convert_zip_keeps_documents_with_the_same_stem(
+    tmp_path: Path, sources: list[str], expected: list[str]
+):
+    docs = [_converted_with_text(s, f"source {i}") for i, s in enumerate(sources)]
+    result = _convert_zip(tmp_path, docs)
+    assert _zip_texts(result) == {n: f"source {i}" for i, n in enumerate(expected)}
+
+
+def test_convert_zip_chunks_keep_documents_with_the_same_stem(tmp_path: Path):
+    task = Task(
+        task_id="task-1",
+        target=ZipTarget(),
+        convert_options=ConvertDocumentsOptions(
+            to_formats=[OutputFormat.MARKDOWN, OutputFormat.CHUNKS]
+        ),
+    )
+    chunker_manager = Mock(spec=DocumentChunkerManager)
+    chunker_manager.chunk_document.return_value = []
+    task_result = process_exportable_results(
+        task=task,
+        exportable_documents=[_converted("report.md"), _converted("report.html")],
+        work_dir=tmp_path,
+        chunker_manager=chunker_manager,
+        chunking_options=HybridChunkerOptions(),
+    )
+    assert isinstance(task_result.result, ZipArchiveResult)
+    assert set(_zip_texts(task_result.result)) == {
+        "report.md",
+        "report.chunks.jsonl",
+        "report_2.md",
+        "report_2.chunks.jsonl",
+    }
 
 
 def test_chunk_zip_named_after_single_document(tmp_path: Path):
