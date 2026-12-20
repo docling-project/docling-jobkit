@@ -160,6 +160,42 @@ def test_s3_count_documents_clips_to_max_num_elements(minio_coords):
     assert processor._count_documents() == 3
 
 
+@pytest.mark.parametrize(
+    ("max_num_elements", "expected"),
+    [
+        (None, ["incoming/a.pdf", "incoming/sub/b.pdf"]),
+        (1, ["incoming/a.pdf"]),
+        (3, ["incoming/a.pdf", "incoming/sub/b.pdf"]),
+    ],
+)
+def test_s3_skips_folder_marker_objects(minio_coords, max_num_elements, expected):
+    capped_coords = minio_coords.model_copy(
+        update={"max_num_elements": max_num_elements}
+    )
+    processor = S3SourceProcessor(capped_coords)
+    processor._client = MagicMock()
+    paginator = processor._client.get_paginator.return_value
+    paginator.paginate.return_value = [
+        {
+            "Contents": [
+                {"Key": "incoming/", "Size": 0},
+                {"Key": "incoming/a.pdf", "Size": 1},
+            ]
+        },
+        {
+            "Contents": [
+                {"Key": "incoming/sub/", "Size": 0},
+                {"Key": "incoming/sub/b.pdf", "Size": 2},
+            ]
+        },
+    ]
+
+    doc_ids = list(processor._list_document_ids())
+
+    assert [doc_id.key for doc_id in doc_ids] == expected
+    assert processor._count_documents() == len(expected)
+
+
 def test_s3_iterate_documents_respects_max_num_elements(minio_coords):
     capped_coords = minio_coords.model_copy(update={"max_num_elements": 2})
     processor = S3SourceProcessor(capped_coords)
