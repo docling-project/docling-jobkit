@@ -382,11 +382,28 @@ def _validate_no_s3_source_in_passthrough(task: Task) -> None:
         )
 
 
-def _rewound(source: ConverterSource) -> ConverterSource:
-    """Return the source ready to read again; a retry must not see an empty stream."""
-    if isinstance(source, DocumentStream):
-        source.stream.seek(0)
-    return source
+class _ReplayableSource:
+    """Hand out an inline stream that each attempt can read from the start.
+
+    Extraction closes the stream it reads, so seeking the original stream back
+    fails on a retry ("I/O operation on closed file"). The bytes are copied once
+    and every call returns a new ``DocumentStream`` over its own buffer.
+    """
+
+    def __init__(self, source: ConverterSource):
+        self._source = source
+        self._data: bytes | None = None
+
+    def __call__(self) -> ConverterSource:
+        source = self._source
+        if not isinstance(source, DocumentStream):
+            return source
+        if self._data is None:
+            stream = source.stream
+            position = stream.tell()
+            self._data = stream.read()
+            stream.seek(position)
+        return DocumentStream(name=source.name, stream=BytesIO(self._data))
 
 
 def _offset_chunk_refs(
@@ -1060,6 +1077,10 @@ class DoclingProcessorConverterDeployment:
             except Exception as exc:  # pragma: no cover - exercised in tests via mocks
                 last_exception = exc
                 failure = None
+                if is_request_wide_capability_failure(exc):
+                    # Pipeline setup failed before any document was read.
+                    # The same setup fails again on every attempt.
+                    raise
                 if task is not None:
                     failure = classify_ray_public_task_failure(
                         exc,
@@ -1256,7 +1277,7 @@ class DoclingProcessorConverterDeployment:
                         for identity in identities
                     ]
                 work = [
-                    (identity, _source_filename(source), partial(_rewound, source))
+                    (identity, _source_filename(source), _ReplayableSource(source))
                     for identity, source in zip(identities, sources, strict=True)
                 ]
                 total_docs = len(work)

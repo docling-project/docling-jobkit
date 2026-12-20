@@ -12,7 +12,7 @@ convention).
 import logging
 import sys
 import threading
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 from functools import lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Optional, Union
@@ -34,6 +34,29 @@ from docling.document_extractor import (
 )
 from docling.models.inference_engines.vlm.base import VlmEngineType
 from docling.pipeline.extraction_vlm_pipeline import ExtractionVlmPipeline
+
+from docling_jobkit.public_errors import PipelineInitializationError
+
+
+def _raised_from_pipeline_setup(exc: BaseException) -> bool:
+    """Return true when ``exc`` escaped while docling built an extraction pipeline.
+
+    ``DocumentExtractor`` builds the pipeline of a format lazily, on the first
+    document of that format, in ``_get_pipeline``. That step depends only on the
+    request options and ``artifacts_path``, so its failure applies to the whole
+    request. Errors raised later, while one document is extracted, do not pass
+    through ``_get_pipeline``.
+    """
+    tb = exc.__traceback__
+    while tb is not None:
+        code = tb.tb_frame.f_code
+        if code.co_name == "_get_pipeline" and code.co_filename.endswith(
+            "document_extractor.py"
+        ):
+            return True
+        tb = tb.tb_next
+    return False
+
 
 if TYPE_CHECKING:
     from docling_jobkit.convert.manager import DoclingConverterManagerConfig
@@ -220,6 +243,38 @@ class DocumentExtractionManager:
             extractor = self._get_extractor(pipe_opts.model_dump_json(), formats)
         # raises_on_error=False: per-document failures surface as FAILURE status
         # on each DocumentExtractionResult rather than aborting the whole task.
+        # extract_all() is lazy: pipeline setup runs while the caller iterates,
+        # so tag setup failures on each step, not only on the call.
+        return self._tagged_results(
+            self._extract_all(extractor, sources, extraction_spec, options, headers)
+        )
+
+    @staticmethod
+    def _tagged_results(
+        results: Iterable[DocumentExtractionResult],
+    ) -> Iterator[DocumentExtractionResult]:
+        iterator = iter(results)
+        while True:
+            try:
+                result = next(iterator)
+            except StopIteration:
+                return
+            except PipelineInitializationError:
+                raise
+            except Exception as exc:
+                if _raised_from_pipeline_setup(exc):
+                    raise PipelineInitializationError(str(exc)) from exc
+                raise
+            yield result
+
+    def _extract_all(
+        self,
+        extractor: DocumentExtractor,
+        sources: Iterable[Union[Path, str, DocumentStream]],
+        extraction_spec: ExtractionSpec,
+        options: ExtractDocumentsOptions,
+        headers: Optional[dict[str, str]],
+    ) -> Iterable[DocumentExtractionResult]:
         return extractor.extract_all(
             sources,
             spec=extraction_spec,
