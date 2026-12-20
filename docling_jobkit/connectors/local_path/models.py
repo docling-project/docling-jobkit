@@ -21,8 +21,9 @@ class LocalPathSource(BaseModel):
         str,
         Field(
             description=(
-                "Glob pattern for matching files within a directory. Only applies "
-                "to directories and defaults to all files."
+                "Glob pattern for matching files within a directory, where "
+                "`{a,b}` matches either alternative. Only applies to directories "
+                "and defaults to all files."
             ),
             examples=["*.pdf", "*.{pdf,docx}", "**/*.pdf", "report_*.pdf"],
         ),

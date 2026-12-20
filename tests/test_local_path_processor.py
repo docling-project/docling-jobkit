@@ -141,6 +141,50 @@ def test_local_path_directory_non_recursive(temp_test_dir):
             assert doc_id.path.parent == temp_test_dir
 
 
+@pytest.mark.parametrize(
+    ("pattern", "recursive", "expected"),
+    [
+        (
+            "*.{pdf,docx}",
+            True,
+            [
+                "file1.pdf",
+                "file2.pdf",
+                "subdir1/file4.pdf",
+                "subdir1/nested/file5.pdf",
+                "subdir2/file6.docx",
+            ],
+        ),
+        ("*.{pdf,txt}", False, ["file1.pdf", "file2.pdf", "file3.txt"]),
+        ("*.{pdf,{txt,docx}}", False, ["file1.pdf", "file2.pdf", "file3.txt"]),
+        ("file{1,2}.{pdf,txt}", False, ["file1.pdf", "file2.pdf"]),
+        ("{*.pdf,file1.*}", False, ["file1.pdf", "file2.pdf"]),
+        ("file1.{pdf,pdf}", False, ["file1.pdf"]),
+        ("*.{pdf,docx", False, []),
+    ],
+)
+def test_local_path_brace_pattern(temp_test_dir, pattern, recursive, expected):
+    """Brace alternatives match like in a shell, and a file is listed once."""
+    source = LocalPathSource(path=temp_test_dir, pattern=pattern, recursive=recursive)
+
+    with LocalPathSourceProcessor(source) as processor:
+        found = [
+            i.path.relative_to(temp_test_dir).as_posix()
+            for i in processor._list_document_ids()
+        ]
+
+    assert sorted(found) == expected
+
+
+def test_local_path_brace_without_comma_is_literal(tmp_path):
+    """A brace group without a comma is part of the file name."""
+    (tmp_path / "a{x}.pdf").write_bytes(b"%PDF-1.4")
+    source = LocalPathSource(path=tmp_path, pattern="a{x}.pdf")
+
+    with LocalPathSourceProcessor(source) as processor:
+        assert [i.path.name for i in processor._list_document_ids()] == ["a{x}.pdf"]
+
+
 def test_local_path_all_files(temp_test_dir):
     """Test processing all files with default pattern."""
     source = LocalPathSource(
