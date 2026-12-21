@@ -18,9 +18,13 @@ from rq.job import Job, JobStatus
 from rq.registry import StartedJobRegistry
 
 from docling.datamodel.base_models import DocumentStream
+from docling.datamodel.extraction import ExtractionSpec
 from docling.datamodel.service.callbacks import CallbackSpec
 from docling.datamodel.service.chunking import BaseChunkerOptions
-from docling.datamodel.service.options import ConvertDocumentsOptions
+from docling.datamodel.service.options import (
+    ConvertDocumentsOptions,
+    ExtractDocumentsOptions,
+)
 from docling.datamodel.service.requests import FileSourceRequest
 from docling.datamodel.service.targets import InBodyTarget
 from docling.datamodel.service.tasks import TaskProcessingMeta, TaskType
@@ -66,6 +70,13 @@ class RQOrchestratorConfig(BaseModel):
     presigned_config: PresignedConfig | None = None
     allowed_target_kinds: Optional[set[str]] = None
     allow_external_plugins: bool = False
+    # Let task sources and targets without their own credentials use the identity of
+    # the process (default credential chain, workload identity, instance role) or
+    # credential files on the server. Any client can then act with that identity on
+    # every resource it can reach, and the client selects the endpoint. Enable this
+    # only when all clients are trusted with that access. It does not apply to
+    # presigned_config, which is operator configuration.
+    allow_server_identity_for_tasks: bool = False
 
     @model_validator(mode="after")
     def resolve_redis_gate_concurrency(self) -> "RQOrchestratorConfig":
@@ -97,6 +108,7 @@ _RQ_JOB_GONE = _RQJobGone()
 _TASK_METADATA_PREFIX = "docling:tasks:"
 _TERMINAL_TASK_STATUSES = (TaskStatus.SUCCESS, TaskStatus.FAILURE)
 _METADATA_GUARD_MAX_ATTEMPTS = 3
+_RQ_PENDING_JOB_STATUSES = (JobStatus.QUEUED, JobStatus.SCHEDULED, JobStatus.DEFERRED)
 
 
 def _encode_document_stream(source: "DocumentStream") -> str:
@@ -130,6 +142,20 @@ def _read_stored_task_status(
         return True, TaskStatus(raw_status)
     except ValueError:
         return True, None
+
+
+def _parse_rq_job_status(raw: bytes | str | None) -> JobStatus | None:
+    if raw is None:
+        return None
+    if isinstance(raw, (bytes, bytearray)):
+        try:
+            raw = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            return None
+    try:
+        return JobStatus(raw)
+    except ValueError:
+        return None
 
 
 class RQOrchestrator(BaseOrchestrator):
@@ -203,7 +229,10 @@ class RQOrchestrator(BaseOrchestrator):
         callbacks: list[CallbackSpec] | None = None,
         metadata: dict[str, Any] | None = None,
         targets: list[TaskTarget] | None = None,
+        extract_options: ExtractDocumentsOptions | None = None,
+        extract_spec: ExtractionSpec | None = None,
         target_document_version: str | None = None,
+        target_extraction_version: str | None = None,
     ) -> Task:
         resolved_targets = self._resolve_enqueue_targets(target, targets)
         self._validate_targets(resolved_targets)
@@ -241,11 +270,14 @@ class RQOrchestrator(BaseOrchestrator):
                     "sources": rq_sources,
                     "convert_options": convert_options,
                     "chunking_options": chunking_options,
+                    "extract_options": extract_options,
+                    "extract_spec": extract_spec,
                     "chunking_export_options": chunking_export_options,
                     "targets": resolved_targets,
                     "callbacks": callbacks or [],
                     "metadata": metadata or {},
                     "target_document_version": target_document_version,
+                    "target_extraction_version": target_extraction_version,
                 },
                 allow_external_plugins=self.config.allow_external_plugins,
             )
@@ -453,6 +485,7 @@ class RQOrchestrator(BaseOrchestrator):
                 "callbacks",
                 "metadata",
                 "target_document_version",
+                "target_extraction_version",
             ):
                 if data.get(field_name) is not None:
                     task_kwargs[field_name] = data[field_name]
@@ -498,6 +531,9 @@ class RQOrchestrator(BaseOrchestrator):
                 },
                 metadata=job_task_data.get("metadata") or {},
                 target_document_version=job_task_data.get("target_document_version"),
+                target_extraction_version=job_task_data.get(
+                    "target_extraction_version"
+                ),
             )
 
             self.tasks[task_id] = temp_task
@@ -555,12 +591,14 @@ class RQOrchestrator(BaseOrchestrator):
                     ex=self.config.results_ttl,
                 )
                 return
-            await self._store_active_task_metadata(key, payload, task.task_id)
+            await self._store_active_task_metadata(
+                key, payload, task.task_id, task.task_status
+            )
         except Exception as exc:
             _log.error(f"Store task {task.task_id}: {exc}")
 
     async def _store_active_task_metadata(
-        self, key: str, payload: str, task_id: str
+        self, key: str, payload: str, task_id: str, incoming_status: TaskStatus
     ) -> None:
         """Write without expiry unless a terminal record is still present."""
         for attempt in range(1, _METADATA_GUARD_MAX_ATTEMPTS + 1):
@@ -577,6 +615,21 @@ class RQOrchestrator(BaseOrchestrator):
                             f"active write skipped"
                         )
                         return
+                    if (
+                        stored_status is TaskStatus.STARTED
+                        and incoming_status is TaskStatus.PENDING
+                    ):
+                        job_key = Job.key_for(task_id)
+                        await pipe.watch(job_key)
+                        rq_status = _parse_rq_job_status(
+                            await pipe.hget(job_key, "status")
+                        )
+                        if rq_status not in _RQ_PENDING_JOB_STATUSES:
+                            _log.debug(
+                                f"Store task {task_id}: started metadata kept, "
+                                f"pending write skipped"
+                            )
+                            return
                     pipe.multi()
                     pipe.set(key, payload)
                     await pipe.execute()

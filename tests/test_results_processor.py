@@ -133,3 +133,24 @@ def test_results_processor_keys_artifacts_by_basename(tmp_path: Path):
     assert uploaded_targets == ["json/doc.json", "md/doc.md", "pdf/doc.pdf"]
     # The export must not have contaminated the source directory.
     assert sorted(p.name for p in source_dir.iterdir()) == ["doc.pdf"]
+
+
+def test_document_dataframe_uses_public_pandas_concat(tmp_path: Path):
+    import pandas as pd
+
+    source = tmp_path / "input.pdf"
+    source.write_bytes(b"%PDF-1.4")
+    input_doc = InputDocument(
+        path_or_stream=source, format=InputFormat.PDF, backend=_DummyBackend
+    )
+    result = ConversionResult(
+        input=input_doc,
+        status=ConversionStatus.SUCCESS,
+        document=DoclingDocument(name="frame"),
+    )
+    processor = ResultsProcessor(target_processors=[], scratch_dir=tmp_path / "scratch")
+    frame = processor.document_to_dataframe(result, pd.DataFrame(), "first.pdf")
+    frame = processor.document_to_dataframe(result, frame, "second.pdf")
+    assert frame["filename"].tolist() == ["first.pdf", "second.pdf"]
+    assert frame.index.tolist() == [0, 0]  # Preserve the previous append semantics.
+    assert frame["pdf"].tolist() == [bytearray(b"%PDF-1.4")] * 2

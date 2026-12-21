@@ -1,18 +1,20 @@
 import logging
+import re
 import shutil
 import tempfile
 import time
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence
 from contextlib import ExitStack
 from dataclasses import dataclass
 from enum import Enum
-from pathlib import Path
+from pathlib import Path, PurePath
 from typing import TYPE_CHECKING, Any, Optional
 
 from docling.datamodel.base_models import InputFormat, OutputFormat
 from docling.datamodel.document import ConversionStatus
 from docling.datamodel.service.callbacks import (
     DocumentCompletedItem,
+    ModelUsageItem,
     ProcessedDocsItem,
     ProgressDocumentCompleted,
     ProgressSetNumDocs,
@@ -80,6 +82,35 @@ class CallbackMode(str, Enum):
     CHILD_ONLY = "child_only"
 
 
+_UNSAFE_FILENAME_CHARS = re.compile(r'[\x00-\x1f\x7f"*/:<>?\\|]')
+
+
+def single_document_zip_filename(
+    sources: Sequence[PurePath | str],
+) -> Optional[str]:
+    """Return a download name for a zip that holds exactly one source document.
+
+    Multi-document tasks return ``None`` so downstream keeps the generic name.
+    The source name is user-supplied, so path components, control characters,
+    quotes and other characters unsafe in filenames or HTTP headers are dropped
+    or replaced. A stem that ends up empty also returns ``None``.
+    """
+    if len(sources) != 1:
+        return None
+    # Keep only the last path component, whatever the separator style.
+    name = str(sources[0]).replace("\\", "/").rsplit("/", 1)[-1]
+    # Drop the last extension by hand, treating leading dots as part of the
+    # name: PurePath.stem disagrees across Python versions on names like "..pdf".
+    core = name.lstrip(".")
+    stem, dot, _ = core.rpartition(".")
+    if not dot:
+        stem = core
+    stem = _UNSAFE_FILENAME_CHARS.sub("_", stem).strip(" .")
+    if not stem:
+        return None
+    return f"{stem}.zip"
+
+
 def _count_document_statuses(
     exportable_documents: list[ExportableDocument],
 ) -> tuple[int, int, int]:
@@ -99,13 +130,14 @@ def _build_processed_docs_item(
     exportable_document: ExportableDocument,
     *,
     debug_error_details: bool,
+    source: str | None = None,
 ) -> ProcessedDocsItem:
     summary_error = render_public_error_list(
         exportable_document.errors,
         debug_enabled=debug_error_details,
     )
     return ProcessedDocsItem(
-        source=str(exportable_document.file),
+        source=source or str(exportable_document.file),
         status=exportable_document.status,
         error=summary_error
         or (
@@ -165,6 +197,8 @@ def _maybe_emit_document_completed(
     total_docs: int,
     callback_mode: CallbackMode,
     debug_error_details: bool,
+    model_usage: list[ModelUsageItem] | None = None,
+    source: str | None = None,
 ) -> None:
     if not callback_invoker or not callbacks:
         return
@@ -172,6 +206,7 @@ def _maybe_emit_document_completed(
     processed_doc = _build_processed_docs_item(
         exportable_document,
         debug_error_details=debug_error_details,
+        source=source,
     )
     callback_invoker.invoke_callbacks_async(
         callbacks=callbacks,
@@ -180,6 +215,8 @@ def _maybe_emit_document_completed(
             document=_build_document_completed_item(
                 exportable_document,
                 error=processed_doc.error,
+                model_usage=model_usage,
+                source=source,
             ),
             total_processed=total_processed,
             total_docs=total_docs,
@@ -225,6 +262,7 @@ def _export_document_as_content(
     image_mode: ImageRefMode,
     md_page_break_placeholder: str,
     md_compact_tables: bool,
+    artifacts_dir: Path,
 ) -> ExportDocumentResponse:
     document = ExportDocumentResponse(filename=exportable_document.file.name)
 
@@ -233,7 +271,7 @@ def _export_document_as_content(
         and exportable_document.document is not None
     ):
         new_doc = exportable_document.document._make_copy_with_refmode(
-            Path(), image_mode, page_no=None
+            artifacts_dir, image_mode, page_no=None, reference_path=artifacts_dir
         )
 
         # Create the different formats
@@ -261,6 +299,8 @@ def _build_document_completed_item(
     exportable_document: ExportableDocument,
     *,
     error: str | None,
+    model_usage: list[ModelUsageItem] | None = None,
+    source: str | None = None,
 ) -> DocumentCompletedItem:
     document_type: InputFormat | None = exportable_document.document_type
     num_pages: int | None = None
@@ -277,7 +317,7 @@ def _build_document_completed_item(
         num_pictures = len(exportable_document.document.pictures)
 
     return DocumentCompletedItem(
-        source=str(exportable_document.file),
+        source=source or str(exportable_document.file),
         status=exportable_document.status,
         document_type=document_type,
         num_pages=num_pages,
@@ -291,6 +331,7 @@ def _build_document_completed_item(
         ),
         doc_hash=exportable_document.document_hash,
         error=error,
+        model_usage=model_usage,
     )
 
 
@@ -749,6 +790,7 @@ def _process_remote_exportable_results(
     md_compact_tables: bool,
     start_time: float,
     allow_external_plugins: bool,
+    allow_server_identity_for_tasks: bool,
     chunker_manager: Optional["DocumentChunkerManager"] = None,
     chunking_options: Optional[BaseChunkerOptions] = None,
 ) -> _ProcessedExportResults:
@@ -783,6 +825,7 @@ def _process_remote_exportable_results(
         with get_target_processor(
             first_target,  # type: ignore[arg-type]
             allow_external_plugins=allow_external_plugins,
+            allow_server_identity_for_tasks=allow_server_identity_for_tasks,
             presigned_config=presigned_config,
             task=task,
         ) as base_target_processor:
@@ -864,7 +907,9 @@ def _process_remote_exportable_results(
             processors = [
                 stack.enter_context(
                     get_target_processor(
-                        t, allow_external_plugins=allow_external_plugins
+                        t,
+                        allow_external_plugins=allow_external_plugins,
+                        allow_server_identity_for_tasks=allow_server_identity_for_tasks,
                     )
                 )
                 for t in all_targets
@@ -951,6 +996,7 @@ def _process_exportable_results_internal(
     start_time: Optional[float] = None,
     callback_mode: CallbackMode = CallbackMode.FULL,
     allow_external_plugins: bool = False,
+    allow_server_identity_for_tasks: bool = False,
     chunker_manager: Optional["DocumentChunkerManager"] = None,
     chunking_options: Optional[BaseChunkerOptions] = None,
 ) -> _ProcessedExportResults:
@@ -1013,6 +1059,7 @@ def _process_exportable_results_internal(
             md_compact_tables=conversion_options.md_compact_tables,
             start_time=start_time,
             allow_external_plugins=allow_external_plugins,
+            allow_server_identity_for_tasks=allow_server_identity_for_tasks,
             chunker_manager=chunker_manager,
             chunking_options=chunking_options,
         )
@@ -1057,6 +1104,7 @@ def _process_exportable_results_internal(
             image_mode=conversion_options.image_export_mode,
             md_page_break_placeholder=conversion_options.md_page_break_placeholder,
             md_compact_tables=conversion_options.md_compact_tables,
+            artifacts_dir=work_dir / "artifacts",
         )
         if chunks_in_formats:
             _log.debug(
@@ -1121,11 +1169,17 @@ def _process_exportable_results_internal(
             with get_target_processor(
                 first_target,  # type: ignore[arg-type]
                 allow_external_plugins=allow_external_plugins,
+                allow_server_identity_for_tasks=allow_server_identity_for_tasks,
             ) as target_processor:
                 target_processor.upload_archive(file_path)
             task_result = RemoteTargetResult()
         else:
-            task_result = ZipArchiveResult(content=file_path.read_bytes())
+            task_result = ZipArchiveResult(
+                content=file_path.read_bytes(),
+                filename=single_document_zip_filename(
+                    [doc.file for doc in finalized_documents]
+                ),
+            )
 
     processing_time = time.monotonic() - start_time
     _log.info(
@@ -1169,6 +1223,7 @@ def process_exportable_results(
     start_time: Optional[float] = None,
     callback_mode: CallbackMode = CallbackMode.FULL,
     allow_external_plugins: bool = False,
+    allow_server_identity_for_tasks: bool = False,
     chunker_manager: Optional["DocumentChunkerManager"] = None,
     chunking_options: Optional[BaseChunkerOptions] = None,
 ) -> DoclingTaskResult:
@@ -1183,6 +1238,7 @@ def process_exportable_results(
         start_time=start_time,
         callback_mode=callback_mode,
         allow_external_plugins=allow_external_plugins,
+        allow_server_identity_for_tasks=allow_server_identity_for_tasks,
         chunker_manager=chunker_manager,
         chunking_options=chunking_options,
     )

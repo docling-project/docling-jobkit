@@ -3,6 +3,7 @@ import logging
 import shutil
 import tempfile
 import threading
+import weakref
 from contextlib import nullcontext
 from pathlib import Path
 from typing import Any, Callable, ContextManager, Optional, Union
@@ -10,14 +11,21 @@ from typing import Any, Callable, ContextManager, Optional, Union
 import msgpack
 import redis as sync_redis
 from rq import SimpleWorker, get_current_job
+from rq.timeouts import JobTimeoutException
 
 from docling.datamodel.base_models import DocumentStream
 from docling.datamodel.service.sources import FileSource
 from docling.datamodel.service.tasks import TaskType
+from docling.datamodel.settings import settings as docling_settings
 
 from docling_jobkit.convert.chunking import (
     DocumentChunkerManager,
     process_chunkable_results,
+)
+from docling_jobkit.convert.extraction_execution import run_extraction_task
+from docling_jobkit.convert.extraction_manager import (
+    DocumentExtractionManager,
+    DocumentExtractionManagerConfig,
 )
 from docling_jobkit.convert.manager import (
     DoclingConverterManager,
@@ -56,11 +64,36 @@ def _null_phase_cm(_: str) -> ContextManager[Any]:
     return nullcontext()
 
 
+# One extraction manager per converter manager, so that the extraction models
+# stay cached across jobs. The job signature stays the same.
+_extraction_managers: weakref.WeakKeyDictionary[
+    DoclingConverterManager, DocumentExtractionManager
+] = weakref.WeakKeyDictionary()
+_extraction_managers_lock = threading.Lock()
+
+
+def get_extraction_manager(
+    conversion_manager: DoclingConverterManager,
+) -> DocumentExtractionManager:
+    """Return the extraction manager that uses this converter's configuration."""
+    with _extraction_managers_lock:
+        manager = _extraction_managers.get(conversion_manager)
+        if manager is None:
+            manager = DocumentExtractionManager(
+                DocumentExtractionManagerConfig.from_converter_config(
+                    conversion_manager.config
+                )
+            )
+            _extraction_managers[conversion_manager] = manager
+        return manager
+
+
 def _prepare_convert_sources(
     task: Task,
     *,
     max_file_size: int | None = None,
     allow_external_plugins: bool = False,
+    allow_server_identity_for_tasks: bool = False,
     on_source_prepared: Optional[_SourcePreparedHook] = None,
 ) -> tuple[
     list[Union[str, DocumentStream]],
@@ -71,6 +104,7 @@ def _prepare_convert_sources(
         task,
         max_file_size=max_file_size,
         allow_external_plugins=allow_external_plugins,
+        allow_server_identity_for_tasks=allow_server_identity_for_tasks,
     )
     source_info: list[dict[str, str]] = []
 
@@ -92,6 +126,92 @@ def _prepare_convert_sources(
             on_source_prepared(idx, source, info, raw_bytes)
 
     return convert_sources, headers, source_info
+
+
+def _run_conversion(
+    task: Task,
+    conversion_manager: DoclingConverterManager,
+    orchestrator_config: RQOrchestratorConfig,
+    workdir: Path,
+    callback_invoker: Optional[CallbackInvoker],
+    source_info: list[dict[str, str]],
+    *,
+    phase_cm: _PhaseContextFactory,
+    on_source_prepared: Optional[_SourcePreparedHook] = None,
+    on_sources_prepared: Optional[_SourcesPreparedHook] = None,
+) -> DoclingTaskResult:
+    """Convert or chunk the task's documents. Fills ``source_info``."""
+    with phase_cm("prepare_sources"):
+        convert_sources, headers, prepared_info = _prepare_convert_sources(
+            task,
+            max_file_size=conversion_manager.config.max_file_size,
+            allow_external_plugins=orchestrator_config.allow_external_plugins,
+            allow_server_identity_for_tasks=orchestrator_config.allow_server_identity_for_tasks,
+            on_source_prepared=on_source_prepared,
+        )
+        source_info.extend(prepared_info)
+        if on_sources_prepared:
+            on_sources_prepared(
+                source_info,
+                len(convert_sources),
+                headers is not None,
+            )
+
+    if not task.convert_options:
+        raise RuntimeError("No conversion options")
+
+    with phase_cm("convert_documents"):
+        conv_results = conversion_manager.convert_documents(
+            sources=convert_sources,
+            options=task.convert_options,
+            headers=headers,
+        )
+
+    exportable_documents = (
+        ExportableDocument.from_conversion_result(
+            conv_res,
+            source_index=idx,
+            source_uri=(
+                source_to_public_uri(task.sources[idx])
+                if idx < len(task.sources)
+                else str(conv_res.input.file)
+            ),
+            target_document_version=task.target_document_version,
+        )
+        for idx, conv_res in enumerate(conv_results)
+    )
+
+    chunking_options = conversion_manager.parse_chunking_options(task.convert_options)
+    chunker_manager = DocumentChunkerManager()
+    with phase_cm("process_results"):
+        if task.task_type == TaskType.CONVERT:
+            with phase_cm("process_export_results"):
+                processed_results = process_exportable_results(
+                    task=task,
+                    exportable_documents=exportable_documents,
+                    work_dir=workdir,
+                    presigned_config=orchestrator_config.presigned_config,
+                    callback_invoker=callback_invoker,
+                    debug_error_details=orchestrator_config.debug_error_details,
+                    expected_doc_count=len(convert_sources),
+                    allow_external_plugins=orchestrator_config.allow_external_plugins,
+                    allow_server_identity_for_tasks=orchestrator_config.allow_server_identity_for_tasks,
+                    chunker_manager=chunker_manager,
+                    chunking_options=chunking_options,
+                )
+        elif task.task_type == TaskType.CHUNK:
+            with phase_cm("process_chunk_results"):
+                processed_results = process_chunkable_results(
+                    task=task,
+                    exportable_documents=exportable_documents,
+                    work_dir=workdir,
+                    callback_invoker=callback_invoker,
+                    debug_error_details=orchestrator_config.debug_error_details,
+                    expected_doc_count=len(convert_sources),
+                )
+        else:
+            raise RuntimeError(f"Unsupported task type: {task.task_type}")
+    return processed_results
 
 
 def _run_docling_task(
@@ -131,78 +251,32 @@ def _run_docling_task(
         if not conversion_manager:
             raise RuntimeError("No converter")
 
-        with phase_cm("prepare_sources"):
-            convert_sources, headers, source_info = _prepare_convert_sources(
-                task,
-                max_file_size=conversion_manager.config.max_file_size,
-                allow_external_plugins=orchestrator_config.allow_external_plugins,
-                on_source_prepared=on_source_prepared,
-            )
-            if on_sources_prepared:
-                on_sources_prepared(
-                    source_info,
-                    len(convert_sources),
-                    headers is not None,
-                )
-
-        if not task.convert_options:
-            raise RuntimeError("No conversion options")
-
-        with phase_cm("convert_documents"):
-            conv_results = conversion_manager.convert_documents(
-                sources=convert_sources,
-                options=task.convert_options,
-                headers=headers,
-            )
-
-        exportable_documents = (
-            ExportableDocument.from_conversion_result(
-                conv_res,
-                source_index=idx,
-                source_uri=(
-                    source_to_public_uri(task.sources[idx])
-                    if idx < len(task.sources)
-                    else str(conv_res.input.file)
-                ),
-                target_document_version=task.target_document_version,
-            )
-            for idx, conv_res in enumerate(conv_results)
-        )
-
-        chunking_options = conversion_manager.parse_chunking_options(
-            task.convert_options
-        )
-        chunker_manager = DocumentChunkerManager()
         processed_results: DoclingTaskResult
-        with phase_cm("process_results"):
-            if task.task_type == TaskType.CONVERT:
-                with phase_cm("process_export_results"):
-                    processed_results = process_exportable_results(
-                        task=task,
-                        exportable_documents=exportable_documents,
-                        work_dir=workdir,
-                        presigned_config=orchestrator_config.presigned_config,
-                        callback_invoker=callback_invoker,
-                        debug_error_details=orchestrator_config.debug_error_details,
-                        expected_doc_count=len(convert_sources),
-                        allow_external_plugins=(
-                            orchestrator_config.allow_external_plugins
-                        ),
-                        chunker_manager=chunker_manager,
-                        chunking_options=chunking_options,
-                    )
-            elif task.task_type == TaskType.CHUNK:
-                with phase_cm("process_chunk_results"):
-                    processed_results = process_chunkable_results(
-                        task=task,
-                        exportable_documents=exportable_documents,
-                        work_dir=workdir,
-                        callback_invoker=callback_invoker,
-                        debug_error_details=orchestrator_config.debug_error_details,
-                        expected_doc_count=len(convert_sources),
-                    )
-            else:
-                raise RuntimeError(f"Unsupported task type: {task.task_type}")
+        if task.task_type == TaskType.EXTRACT:
+            with phase_cm("extract_documents"):
+                processed_results = run_extraction_task(
+                    task,
+                    get_extraction_manager(conversion_manager),
+                    presigned_config=orchestrator_config.presigned_config,
+                    callback_invoker=callback_invoker,
+                    debug_error_details=orchestrator_config.debug_error_details,
+                    allow_external_plugins=orchestrator_config.allow_external_plugins,
+                    # The job timeout applies to the full job, not to one
+                    # document: it must reach RQ and fail the job.
+                    task_wide_exceptions=(JobTimeoutException,),
+                )
+        else:
+            processed_results = _run_conversion(
+                task,
+                conversion_manager,
+                orchestrator_config,
+                workdir,
+                callback_invoker,
+                source_info,
+                phase_cm=phase_cm,
+                on_source_prepared=on_source_prepared,
+                on_sources_prepared=on_sources_prepared,
+            )
 
         with phase_cm("serialize_and_store"):
             safe_data = make_msgpack_safe(processed_results.model_dump())
@@ -257,6 +331,8 @@ class CustomRQWorker(SimpleWorker):
         **kwargs,
     ):
         self.orchestrator_config = orchestrator_config
+        # Let docling's model-backend clients include raw transport errors.
+        docling_settings.debug.error_details = orchestrator_config.debug_error_details
         self.conversion_manager = DoclingConverterManager(cm_config)
         self.scratch_dir = scratch_dir
 
@@ -357,6 +433,7 @@ def clear_cache_task(conversion_manager: DoclingConverterManager, **_):
     """RQ job that clears the converter cache on the worker."""
     _log.info("Clearing converter cache on worker")
     conversion_manager.clear_cache()
+    get_extraction_manager(conversion_manager).clear_cache()
     import gc
 
     gc.collect()

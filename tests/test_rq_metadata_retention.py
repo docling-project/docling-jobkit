@@ -1,6 +1,7 @@
 """Real-Redis retention tests with exact cleanup of UUID-named keys."""
 
 import asyncio
+import datetime
 import json
 import os
 import time
@@ -16,7 +17,9 @@ pytest.importorskip("redis")
 
 import redis as sync_redis
 import redis.asyncio as async_redis
-from rq.job import JobStatus
+from rq import Queue
+from rq.job import Job, JobStatus
+from rq.registry import FailedJobRegistry
 
 from docling.datamodel.service.targets import InBodyTarget
 
@@ -94,7 +97,7 @@ async def owned_keys(redis_client):
     try:
         yield task_id, keys
     finally:
-        await redis_client.delete(*keys)
+        await redis_client.delete(*keys, Job.key_for(task_id))
 
 
 class _InterleavingPipeline:
@@ -115,13 +118,16 @@ class _InterleavingPipeline:
     async def __aexit__(self, *args: Any) -> Any:
         return await self._pipeline.__aexit__(*args)
 
-    async def watch(self, key: str) -> Any:
-        return await self._pipeline.watch(key)
+    async def watch(self, *keys: str) -> Any:
+        return await self._pipeline.watch(*keys)
 
     async def get(self, key: str) -> Any:
         value = await self._pipeline.get(key)
         await self._on_get(key)
         return value
+
+    async def hget(self, key: str, field: str) -> Any:
+        return await self._pipeline.hget(key, field)
 
     def multi(self) -> Any:
         return self._pipeline.multi()
@@ -304,3 +310,105 @@ async def test_metadata_write_leaves_result_key_untouched(
 
     assert await redis_client.get(result_key) == b"result-payload"
     assert 0 < await redis_client.ttl(result_key) <= RESULTS_TTL
+
+
+async def test_started_preserved_when_rq_job_is_started(
+    orchestrator, redis_client, owned_keys
+):
+    task_id, (metadata_key, _) = owned_keys
+    queue_name = f"rq17-{task_id}"
+    sync_client = sync_redis.Redis.from_url(REDIS_URL, socket_connect_timeout=2)
+    try:
+        await orchestrator._store_task_in_redis(_task(task_id, TaskStatus.STARTED))
+        queue = Queue(queue_name, connection=sync_client)
+        job = queue.enqueue(time.sleep, 0, job_id=task_id)
+        job.set_status(JobStatus.STARTED)
+
+        await orchestrator._store_task_in_redis(_task(task_id, TaskStatus.PENDING))
+
+        stored = json.loads(await redis_client.get(metadata_key))
+        assert stored["task_status"] == "started"
+        assert await redis_client.ttl(metadata_key) == -1
+    finally:
+        sync_client.delete(
+            Job.key_for(task_id),
+            queue.key,
+            f"rq:scheduled:{queue_name}",
+            f"rq:failed:{queue_name}",
+        )
+        sync_client.close()
+
+
+async def test_started_preserved_when_rq_job_missing(
+    orchestrator, redis_client, owned_keys
+):
+    task_id, (metadata_key, _) = owned_keys
+
+    await orchestrator._store_task_in_redis(_task(task_id, TaskStatus.STARTED))
+    await redis_client.delete(Job.key_for(task_id))
+
+    await orchestrator._store_task_in_redis(_task(task_id, TaskStatus.PENDING))
+
+    stored = json.loads(await redis_client.get(metadata_key))
+    assert stored["task_status"] == "started"
+    assert await redis_client.ttl(metadata_key) == -1
+
+
+async def test_delayed_scheduled_pending_replaces_started(
+    orchestrator, redis_client, owned_keys
+):
+    task_id, (metadata_key, _) = owned_keys
+    queue_name = f"rq17-{task_id}"
+    sync_client = sync_redis.Redis.from_url(REDIS_URL, socket_connect_timeout=2)
+    try:
+        await orchestrator._store_task_in_redis(_task(task_id, TaskStatus.STARTED))
+        queue = Queue(queue_name, connection=sync_client)
+        job = queue.enqueue_in(
+            datetime.timedelta(hours=1), time.sleep, 0, job_id=task_id
+        )
+        assert job.get_status() == JobStatus.SCHEDULED
+
+        await orchestrator._store_task_in_redis(_task(task_id, TaskStatus.PENDING))
+
+        stored = json.loads(await redis_client.get(metadata_key))
+        assert stored["task_status"] == "pending"
+        assert await redis_client.ttl(metadata_key) == -1
+    finally:
+        sync_client.delete(
+            Job.key_for(task_id),
+            queue.key,
+            f"rq:scheduled:{queue_name}",
+            f"rq:failed:{queue_name}",
+        )
+        sync_client.close()
+
+
+async def test_real_rq_requeue_pending_replaces_started(
+    orchestrator, redis_client, owned_keys
+):
+    task_id, (metadata_key, _) = owned_keys
+    queue_name = f"rq17-{task_id}"
+    sync_client = sync_redis.Redis.from_url(REDIS_URL, socket_connect_timeout=2)
+    try:
+        await orchestrator._store_task_in_redis(_task(task_id, TaskStatus.STARTED))
+        queue = Queue(queue_name, connection=sync_client)
+        job = queue.enqueue(time.sleep, 0, job_id=task_id)
+        job.set_status(JobStatus.FAILED)
+        registry = FailedJobRegistry(name=queue_name, connection=sync_client)
+        registry.add(job)
+        requeued = registry.requeue(task_id)
+        assert requeued.get_status() == JobStatus.QUEUED
+
+        await orchestrator._store_task_in_redis(_task(task_id, TaskStatus.PENDING))
+
+        stored = json.loads(await redis_client.get(metadata_key))
+        assert stored["task_status"] == "pending"
+        assert await redis_client.ttl(metadata_key) == -1
+    finally:
+        sync_client.delete(
+            Job.key_for(task_id),
+            queue.key,
+            f"rq:scheduled:{queue_name}",
+            f"rq:failed:{queue_name}",
+        )
+        sync_client.close()

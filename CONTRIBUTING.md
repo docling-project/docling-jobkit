@@ -24,7 +24,7 @@ are not interested in accepting into the codebase.
 
 ### Fixing Bugs
 
-If you would like to fix a bug, please [raise an issue](https://github.com/docling-project/docling/docling-jobkit) before sending a
+If you would like to fix a bug, please [raise an issue](https://github.com/docling-project/docling-jobkit/issues) before sending a
 pull request so it can be tracked.
 
 ### Merge Approval
@@ -35,6 +35,17 @@ maintainers of each component affected.
 
 For a list of the maintainers, see the [MAINTAINERS.md](MAINTAINERS.md) page.
 
+
+### AI-assisted contributions
+
+You can use AI coding agents to prepare a contribution. The guidance for agents is in
+[AGENTS.md](AGENTS.md). The human who opens the pull request is responsible for it:
+
+- Reproduce the problem on the current `main` before you change code.
+- Search open and recently merged pull requests and issues for the same problem.
+- In the pull request description, state the behavior before and after, the commands you
+  ran with their results, and the checks you did not run.
+- Read review comments yourself. Do not post AI-generated replies without reading them.
 
 ## Legal
 

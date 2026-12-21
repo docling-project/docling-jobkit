@@ -3,6 +3,8 @@ import json
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Optional, Union
 
+from pydantic import BaseModel
+
 from docling_jobkit.connectors.database_target_processor import (
     BaseDatabaseTargetProcessor,
 )
@@ -32,6 +34,18 @@ class OpenSearchTargetProcessor(BaseDatabaseTargetProcessor[_OpenSearchTarget]):
     @classmethod
     def check_dependencies(cls) -> None:
         import opensearchpy  # noqa: F401
+
+    @classmethod
+    def uses_server_identity(cls, config: BaseModel) -> bool:
+        # boto3 uses the default chain when no static keys are given. An assumed role
+        # is assumed with those same credentials.
+        return (
+            isinstance(config, (OpenSearchDocTarget, OpenSearchChunkTarget))
+            and isinstance(config.auth, OpenSearchAWSIAMAuth)
+            and not (
+                config.auth.aws_access_key_id and config.auth.aws_secret_access_key
+            )
+        )
 
     @classmethod
     def get_config_types(cls) -> tuple[type[FieldMappings], ...]:

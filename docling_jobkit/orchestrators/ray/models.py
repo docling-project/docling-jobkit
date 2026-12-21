@@ -180,6 +180,10 @@ class RedisTaskMetadata(BaseModel):
     target_document_version: Optional[str] = Field(
         default=None, description="DoclingDocument version requested by the client"
     )
+    target_extraction_version: Optional[str] = Field(
+        default=None,
+        description="Extraction result version that the client accepts",
+    )
 
     @classmethod
     def _parse_optional_datetime(
@@ -227,6 +231,7 @@ class RedisTaskMetadata(BaseModel):
             finished_at=cls._parse_optional_datetime(redis_mapping.get("finished_at")),
             retry_count=int(redis_mapping.get("retry_count", "0")),
             target_document_version=redis_mapping.get("target_document_version"),
+            target_extraction_version=redis_mapping.get("target_extraction_version"),
         )
 
     def to_task(self) -> Task:
@@ -237,6 +242,7 @@ class RedisTaskMetadata(BaseModel):
             sources=[],
             metadata={"tenant_id": self.tenant_id},
             target_document_version=self.target_document_version,
+            target_extraction_version=self.target_extraction_version,
             error_message=self.error_message,
             failure=self.failure,
             created_at=self.created_at,
@@ -278,6 +284,35 @@ class PassthroughTaskRequest(BaseModel):
     )
 
 
+class ExtractPassthroughRequest(BaseModel):
+    """Extraction of the sources that do not expand (file, HTTP, streams).
+
+    The converter replica extracts these sources one at a time. When
+    ``source_indices`` is set, the request is one part of a fanned-out task and
+    the coordinator sends the task-level callbacks.
+    """
+
+    kind: str = Field(default="extract_passthrough")
+    task: Task = Field(description="Extraction task with the sources to extract")
+    source_indices: Optional[list[int]] = Field(
+        default=None,
+        description="Original request index of each task source; None keeps them",
+    )
+
+
+class ExtractChunkRequest(BaseModel):
+    """Extraction of one chunk of refs from an expandable source."""
+
+    kind: str = Field(default="extract_chunk")
+    task: Task = Field(description="Parent task metadata")
+    chunk: DocumentChunk = Field(
+        description="Data-only source chunk to fetch and extract"
+    )
+    expected_doc_count: int = Field(
+        description="Parent task document count used for callback context"
+    )
+
+
 class MaterializedConvertRequest(BaseModel):
     kind: str = Field(default="materialized_convert")
     artifact_ref: Any = Field(description="Ray ObjectRef with shared PDF bytes")
@@ -308,6 +343,8 @@ class SliceConvertRequest(BaseModel):
 
 ConverterRequest = (
     PassthroughTaskRequest
+    | ExtractPassthroughRequest
+    | ExtractChunkRequest
     | MaterializedConvertRequest
     | SourceChunkConvertRequest
     | SliceConvertRequest

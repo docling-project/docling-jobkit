@@ -47,6 +47,7 @@ def open_chunk_sources(
     *,
     max_file_size: int | None = None,
     allow_external_plugins: bool = False,
+    allow_server_identity_for_tasks: bool = False,
 ) -> Iterator[tuple[Iterator[ConverterSource], Optional[dict[str, Any]]]]:
     """Open a transport chunk and yield ``(sources_iter, headers)``.
 
@@ -57,7 +58,9 @@ def open_chunk_sources(
     ``with`` block, which must therefore enclose the full conversion loop.
     """
     with get_source_processor(
-        chunk.source, allow_external_plugins=allow_external_plugins
+        chunk.source,
+        allow_external_plugins=allow_external_plugins,
+        allow_server_identity_for_tasks=allow_server_identity_for_tasks,
     ) as source_processor:
         headers = _resolve_headers(source_processor, chunk.refs)
 

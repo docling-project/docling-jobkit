@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from rq.exceptions import NoSuchJobError
-from rq.job import JobStatus
+from rq.job import Job, JobStatus
 
 from docling.datamodel.service.targets import InBodyTarget
 
@@ -69,11 +69,16 @@ class _FakePipeline:
     async def __aexit__(self, *args: Any) -> None:
         return None
 
-    async def watch(self, key: str) -> None:
-        self.watched.append(key)
+    async def watch(self, *keys: str) -> None:
+        self.watched.extend(keys)
 
     async def get(self, key: str) -> bytes | None:
         value = self._redis.stored.get(key)
+        return None if value is None else value.encode()
+
+    async def hget(self, key: str, field: str) -> bytes | None:
+        assert field == "status"
+        value = self._redis.job_statuses.get(key)
         return None if value is None else value.encode()
 
     def multi(self) -> None:
@@ -94,6 +99,7 @@ class _FakeAsyncRedis:
 
     def __init__(self) -> None:
         self.stored: dict[str, str] = {}
+        self.job_statuses: dict[str, str] = {}
         self.set_calls: list[dict[str, Any]] = []
         self.pipeline_executions = 0
 
@@ -386,6 +392,48 @@ class TestRQDurableStatus:
         assert orch._async_redis_conn.stored[key] == "not-json"
         assert orch._async_redis_conn.pipeline_executions == 0
         assert "malformed" in caplog.text
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "rq_status",
+        [None, "started", "stopped", "finished", "failed", "bogus"],
+    )
+    async def test_pending_write_preserves_started_without_requeue(
+        self, rq_status: str | None
+    ):
+        orch = _make_orchestrator()
+        task_id = "started-task"
+        key = f"docling:tasks:{task_id}:metadata"
+        orch._async_redis_conn.stored[key] = json.dumps(
+            {"task_id": task_id, "task_status": "started"}
+        )
+        if rq_status is not None:
+            orch._async_redis_conn.job_statuses[Job.key_for(task_id)] = rq_status
+
+        await orch._store_task_in_redis(_make_task(task_id, TaskStatus.PENDING))
+
+        assert (
+            json.loads(orch._async_redis_conn.stored[key])["task_status"] == "started"
+        )
+        assert orch._async_redis_conn.pipeline_executions == 0
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("rq_status", ["queued", "scheduled", "deferred"])
+    async def test_pending_write_replaces_started_after_requeue(self, rq_status: str):
+        orch = _make_orchestrator()
+        task_id = "requeued-task"
+        key = f"docling:tasks:{task_id}:metadata"
+        orch._async_redis_conn.stored[key] = json.dumps(
+            {"task_id": task_id, "task_status": "started"}
+        )
+        orch._async_redis_conn.job_statuses[Job.key_for(task_id)] = rq_status
+
+        await orch._store_task_in_redis(_make_task(task_id, TaskStatus.PENDING))
+
+        assert (
+            json.loads(orch._async_redis_conn.stored[key])["task_status"] == "pending"
+        )
+        assert orch._async_redis_conn.pipeline_executions == 1
 
     @pytest.mark.asyncio
     async def test_store_and_retrieve_error_message(self):

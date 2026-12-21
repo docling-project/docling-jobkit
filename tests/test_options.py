@@ -1,6 +1,7 @@
 import base64
 import sys
 import zipfile
+from io import BytesIO
 from pathlib import Path
 
 import pytest
@@ -10,14 +11,18 @@ from docling.backend.docling_parse_backend import (
 )
 from docling.backend.pypdfium2_backend import PyPdfiumDocumentBackend
 from docling.datamodel import vlm_model_specs
-from docling.datamodel.base_models import InputFormat
+from docling.datamodel.base_models import DocumentStream, InputFormat
 from docling.datamodel.pipeline_options import (
+    AsrPipelineOptions,
     PdfBackend,
     PdfPipelineOptions,
     ProcessingPipeline,
+    VideoPipelineOptions,
     VlmPipelineOptions,
 )
+from docling.datamodel.pipeline_options_asr_model import InlineAsrOptions
 from docling.document_converter import (
+    AudioFormatOption,
     EpubFormatOption,
     ExcelFormatOption,
     HTMLFormatOption,
@@ -25,6 +30,7 @@ from docling.document_converter import (
     OdsFormatOption,
     OdtFormatOption,
     PowerpointFormatOption,
+    VideoFormatOption,
     WordFormatOption,
 )
 from docling.pipeline.vlm_pipeline import VlmPipeline
@@ -445,11 +451,13 @@ def test_picture_description_options_propagate_to_office_formats():
         )
 
 
+_DOT_PNG = base64.b64decode(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk"
+    "+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
+)
+
+
 def _write_epub(path: Path, img_src: str) -> Path:
-    png = base64.b64decode(
-        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk"
-        "+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
-    )
     with zipfile.ZipFile(path, "w") as archive:
         archive.writestr(
             "mimetype", "application/epub+zip", compress_type=zipfile.ZIP_STORED
@@ -480,7 +488,7 @@ def _write_epub(path: Path, img_src: str) -> Path:
             f"<img src={img_src} alt='dot'/>"
             "</body></html>",
         )
-        archive.writestr("OEBPS/images/dot.png", png)
+        archive.writestr("OEBPS/images/dot.png", _DOT_PNG)
     return path
 
 
@@ -500,6 +508,27 @@ def test_epub_pictures_follow_include_images(tmp_path, include_images, img_src):
     assert epub_option.backend_options.enable_remote_fetch is False
 
 
+@pytest.mark.parametrize("include_images", [True, False])
+def test_html_data_uri_pictures_follow_include_images(include_images):
+    """HTML data: images are kept exactly when include_images is set."""
+    m = DoclingConverterManager(config=DoclingConverterManagerConfig())
+    opts = ConvertDocumentsOptions(include_images=include_images)
+    converter = m.get_converter(m.get_pdf_pipeline_opts(opts))
+    uri = "data:image/png;base64," + base64.b64encode(_DOT_PNG).decode()
+
+    html = f"<p>Text.</p><img src='{uri}' alt='dot'>"
+
+    doc = converter.convert(
+        DocumentStream(name="sample.html", stream=BytesIO(html.encode()))
+    ).document
+
+    assert len(doc.pictures) == 1
+    assert (doc.pictures[0].image is not None) is include_images
+    html_option = converter.format_to_options[InputFormat.HTML]
+    assert html_option.backend_options.enable_local_fetch is False
+    assert html_option.backend_options.enable_remote_fetch is False
+
+
 def test_epub_picture_outside_the_archive_keeps_the_document(tmp_path):
     """An image path escaping the extracted archive leaves an empty picture."""
     m = DoclingConverterManager(config=DoclingConverterManagerConfig())
@@ -513,3 +542,50 @@ def test_epub_picture_outside_the_archive_keeps_the_document(tmp_path):
     assert "Text." in doc.export_to_markdown()
     assert len(doc.pictures) == 1
     assert doc.pictures[0].image is None
+
+
+def _audio_video_pipeline_options(
+    m: DoclingConverterManager, opts: ConvertDocumentsOptions
+) -> dict:
+    converter = m.get_converter(m.get_pdf_pipeline_opts(opts))
+    audio_option = converter.format_to_options[InputFormat.AUDIO]
+    video_option = converter.format_to_options[InputFormat.VIDEO]
+    assert isinstance(audio_option, AudioFormatOption)
+    assert isinstance(audio_option.pipeline_options, AsrPipelineOptions)
+    assert isinstance(video_option, VideoFormatOption)
+    assert isinstance(video_option.pipeline_options, VideoPipelineOptions)
+    return {
+        InputFormat.AUDIO: audio_option.pipeline_options,
+        InputFormat.VIDEO: video_option.pipeline_options,
+    }
+
+
+def test_audio_and_video_get_artifacts_path_and_request_options(tmp_path):
+    """Audio and video always get explicit options carrying artifacts_path, so
+    pre-downloaded ASR weights are found, and the request's settings.
+    """
+    m = DoclingConverterManager(
+        config=DoclingConverterManagerConfig(artifacts_path=tmp_path)
+    )
+    opts = ConvertDocumentsOptions(document_timeout=42.0)
+    pdf_pipeline_options = m.get_pdf_pipeline_opts(opts).pipeline_options
+
+    for input_format, options in _audio_video_pipeline_options(m, opts).items():
+        assert options.artifacts_path == tmp_path, input_format
+        assert options.document_timeout == 42.0
+        assert options.enable_remote_services is False
+        assert options.accelerator_options == pdf_pipeline_options.accelerator_options
+        assert options.asr_options == AsrPipelineOptions().asr_options
+
+
+def test_default_asr_preset_reaches_audio_and_video():
+    """The server's default ASR preset is used for audio and video."""
+    m = DoclingConverterManager(
+        config=DoclingConverterManagerConfig(default_asr_preset="whisper_turbo")
+    )
+    expected = InlineAsrOptions.from_preset("whisper_turbo", device=m._asr_device)
+
+    for input_format, options in _audio_video_pipeline_options(
+        m, ConvertDocumentsOptions()
+    ).items():
+        assert options.asr_options == expected, input_format

@@ -10,13 +10,21 @@ from typing import Any, Optional
 from pydantic import BaseModel
 
 from docling.datamodel.base_models import InputFormat
+from docling.datamodel.extraction import ExtractionSpec
 from docling.datamodel.service.callbacks import CallbackSpec
 from docling.datamodel.service.chunking import BaseChunkerOptions
-from docling.datamodel.service.options import ConvertDocumentsOptions
+from docling.datamodel.service.options import (
+    ConvertDocumentsOptions,
+    ExtractDocumentsOptions,
+)
 from docling.datamodel.service.tasks import TaskType
 
 from docling_jobkit.config.target_config import PresignedConfig
 from docling_jobkit.convert.chunking import DocumentChunkerManager
+from docling_jobkit.convert.extraction_manager import (
+    DocumentExtractionManager,
+    DocumentExtractionManagerConfig,
+)
 from docling_jobkit.convert.manager import DoclingConverterManager
 from docling_jobkit.datamodel.chunking import ChunkingExportOptions
 from docling_jobkit.datamodel.result import DoclingTaskResult
@@ -52,6 +60,12 @@ class LocalOrchestrator(BaseOrchestrator):
         self.cm = converter_manager
         self.chunker_manager = DocumentChunkerManager()
         self.worker_cms: list[DoclingConverterManager] = []
+        self.ecm = DocumentExtractionManager(
+            DocumentExtractionManagerConfig.from_converter_config(
+                converter_manager.config
+            )
+        )
+        self.worker_ecms: list[DocumentExtractionManager] = []
         self._task_results: dict[str, DoclingTaskResult] = {}
         self._background_tasks: set[asyncio.Task] = set()
         self.scratch_dir = self.config.scratch_dir or Path(
@@ -70,7 +84,10 @@ class LocalOrchestrator(BaseOrchestrator):
         callbacks: list[CallbackSpec] | None = None,
         metadata: dict[str, Any] | None = None,
         targets: list[TaskTarget] | None = None,
+        extract_options: ExtractDocumentsOptions | None = None,
+        extract_spec: ExtractionSpec | None = None,
         target_document_version: str | None = None,
+        target_extraction_version: str | None = None,
     ) -> Task:
         if options is not None and convert_options is None:
             convert_options = options
@@ -91,10 +108,13 @@ class LocalOrchestrator(BaseOrchestrator):
                 "sources": sources,
                 "convert_options": convert_options,
                 "chunking_options": chunking_options,
+                "extract_options": extract_options,
+                "extract_spec": extract_spec,
                 "chunking_export_options": chunking_export_options,
                 "targets": resolved_targets,
                 "callbacks": callbacks or [],
                 "target_document_version": target_document_version,
+                "target_extraction_version": target_extraction_version,
             },
             allow_external_plugins=self.cm.config.allow_external_plugins,
         )
@@ -139,8 +159,10 @@ class LocalOrchestrator(BaseOrchestrator):
         _log.debug("All workers completed.")
 
     async def warm_up_caches(self):
-        # Converter with default options
-        pdf_format_option = self.cm.get_pdf_pipeline_opts(ConvertDocumentsOptions())
+        # Converter with default options, on the configured default pipeline
+        pdf_format_option = self.cm.get_pdf_pipeline_opts(
+            ConvertDocumentsOptions(pipeline=self.cm.config.default_pipeline)
+        )
         converter = self.cm.get_converter(pdf_format_option)
         converter.initialize_pipeline(InputFormat.PDF)
 
@@ -166,6 +188,9 @@ class LocalOrchestrator(BaseOrchestrator):
         self.chunker_manager.clear_cache()
         for cm in self.worker_cms:
             cm.clear_cache()
+        self.ecm.clear_cache()
+        for ecm in self.worker_ecms:
+            ecm.clear_cache()
         gc.collect()
 
     async def check_connection(self):

@@ -46,6 +46,10 @@ class DocumentChunk(BaseModel, Generic[SourceT, FileIdentifierT]):
         return self.chunk_index
 
 
+class ChunkingNotSupportedError(RuntimeError):
+    """The connector cannot list its documents as refs."""
+
+
 class BaseSourceProcessor(
     Generic[SourceT, FileIdentifierT], AbstractContextManager, ABC
 ):
@@ -82,6 +86,19 @@ class BaseSourceProcessor(
             f"{cls.__name__} must implement get_config_types() to be registered "
             "as a connector plugin."
         )
+
+    @classmethod
+    def uses_server_identity(cls, config: BaseModel) -> bool:
+        """Whether ``config`` would authenticate with credentials of the server.
+
+        Return True when ``config`` carries no complete credentials of its own and
+        the connector would use the identity of the process (default credential
+        chain, workload identity, instance role) or credential files on the
+        server. Such configs are refused unless the operator opts in with
+        ``allow_server_identity_for_tasks``.
+        """
+        del config
+        return False
 
     @classmethod
     def is_expandable(cls, config: BaseModel) -> bool:
@@ -198,7 +215,7 @@ class BaseSourceProcessor(
     ) -> Iterator[DocumentChunk[SourceT, FileIdentifierT]]:
         ids_gen = self._list_document_ids()
         if ids_gen is None:
-            raise RuntimeError("Connector does not support chunking.")
+            raise ChunkingNotSupportedError("Connector does not support chunking.")
 
         chunk_index = 0
         source_index = 0
