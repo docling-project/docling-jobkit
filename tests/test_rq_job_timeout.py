@@ -37,7 +37,9 @@ def _fire_alarm_now() -> None:
 def test_death_penalty_not_swallowed_by_except_exception():
     swallowed = False
 
-    with pytest.raises(JobTimeoutException, match="Task exceeded maximum timeout value"):
+    with pytest.raises(
+        JobTimeoutException, match="Task exceeded maximum timeout value"
+    ):
         with CustomRQWorker.death_penalty_class(
             1, JobTimeoutException, job_id="test-exc"
         ):
@@ -51,7 +53,9 @@ def test_death_penalty_not_swallowed_by_except_exception():
 
 
 def test_death_penalty_raises_even_if_bare_except_swallows_interrupt():
-    with pytest.raises(JobTimeoutException, match="Task exceeded maximum timeout value"):
+    with pytest.raises(
+        JobTimeoutException, match="Task exceeded maximum timeout value"
+    ):
         with CustomRQWorker.death_penalty_class(
             1, JobTimeoutException, job_id="test-bare"
         ):
@@ -64,9 +68,7 @@ def test_death_penalty_raises_even_if_bare_except_swallows_interrupt():
 
 
 def test_death_penalty_normal_completion_returns_cleanly():
-    with CustomRQWorker.death_penalty_class(
-        5, JobTimeoutException, job_id="test-ok"
-    ):
+    with CustomRQWorker.death_penalty_class(5, JobTimeoutException, job_id="test-ok"):
         result = "done"
 
     assert result == "done"
