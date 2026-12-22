@@ -9,10 +9,11 @@ import pytest
 from rq.timeouts import JobTimeoutException
 
 from docling.datamodel.service.options import ConvertDocumentsOptions
+from docling.datamodel.service.targets import InBodyTarget
+
 from docling_jobkit.datamodel.result import DoclingTaskResult, RemoteTargetResult
 from docling_jobkit.datamodel.task import Task
 from docling_jobkit.datamodel.task_meta import TaskStatus
-from docling.datamodel.service.targets import InBodyTarget
 from docling_jobkit.orchestrators.rq.orchestrator import (
     RQOrchestratorConfig,
     _TaskUpdate,
