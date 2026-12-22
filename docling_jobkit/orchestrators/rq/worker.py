@@ -1,17 +1,23 @@
 import base64
 import logging
 import shutil
+import signal
 import tempfile
 import threading
 import weakref
 from contextlib import nullcontext
+from contextvars import ContextVar, Token
 from pathlib import Path
-from typing import Any, Callable, ContextManager, Optional, Union
+from typing import Any, Callable, ContextManager, Literal, Optional, Union
 
 import msgpack
 import redis as sync_redis
 from rq import SimpleWorker, get_current_job
-from rq.timeouts import JobTimeoutException
+from rq.timeouts import (
+    BaseTimeoutException,
+    JobTimeoutException,
+    UnixSignalDeathPenalty,
+)
 
 from docling.datamodel.base_models import DocumentStream
 from docling.datamodel.service.sources import FileSource
@@ -58,6 +64,70 @@ _SourcePreparedHook = Callable[[int, Any, dict[str, str], Optional[bytes]], None
 _SourcesPreparedHook = Callable[[list[dict[str, str]], int, bool], None]
 _ResultStoredHook = Callable[[str, int], None]
 _FailureHook = Callable[[Task, Exception, list[dict[str, str]]], None]
+
+
+class _JobTimeoutInterrupt(BaseException):
+    """Unignorable timeout interrupt raised by ``_UnignorableDeathPenalty``.
+
+    Subclasses ``BaseException`` rather than ``Exception`` so broad
+    ``except Exception:`` handlers inside conversion backends cannot swallow an
+    RQ job timeout and return a truncated document as ``SUCCESS``. Converted
+    back to the configured RQ timeout exception (``JobTimeoutException``) at
+    the task and death-penalty boundaries so RQ failure handling stays
+    unchanged.
+    """
+
+
+_active_death_penalty: ContextVar[Optional["_UnignorableDeathPenalty"]] = ContextVar(
+    "_active_death_penalty", default=None
+)
+
+
+class _UnignorableDeathPenalty(UnixSignalDeathPenalty):
+    """RQ death penalty that ``except Exception:`` handlers cannot swallow."""
+
+    def __init__(
+        self,
+        timeout: int,
+        exception: type[BaseTimeoutException] = BaseTimeoutException,
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(timeout, exception, **kwargs)
+        self._timed_out = False
+        self._timeout_message = (
+            f"Task exceeded maximum timeout value ({self._timeout} seconds)"
+        )
+        self._ctx_token: Optional[Token[Optional[_UnignorableDeathPenalty]]] = None
+
+    def build_timeout_exception(self) -> BaseTimeoutException:
+        return self._exception(self._timeout_message)
+
+    def handle_death_penalty(self, signum: int, frame: Any) -> None:
+        self._timed_out = True
+        raise _JobTimeoutInterrupt(self._timeout_message)
+
+    def __enter__(self) -> None:
+        self._timed_out = False
+        self._ctx_token = _active_death_penalty.set(self)
+        super().__enter__()
+
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> Literal[False]:
+        timed_out_in_body = self._timed_out
+        try:
+            self.cancel_death_penalty()
+        except (_JobTimeoutInterrupt, BaseTimeoutException):
+            # Alarm fired while leaving the block; body is already done.
+            pass
+        finally:
+            if self._ctx_token is not None:
+                _active_death_penalty.reset(self._ctx_token)
+                self._ctx_token = None
+
+        if exc_type is _JobTimeoutInterrupt:
+            raise self.build_timeout_exception() from None
+        if timed_out_in_body and exc_type is None:
+            raise self.build_timeout_exception()
+        return False
 
 
 def _null_phase_cm(_: str) -> ContextManager[Any]:
@@ -278,6 +348,10 @@ def _run_docling_task(
                 on_sources_prepared=on_sources_prepared,
             )
 
+        active_penalty = _active_death_penalty.get()
+        if active_penalty is not None and active_penalty._timed_out:
+            raise active_penalty.build_timeout_exception()
+
         with phase_cm("serialize_and_store"):
             safe_data = make_msgpack_safe(processed_results.model_dump())
             packed = msgpack.packb(safe_data, use_bin_type=True)
@@ -297,7 +371,16 @@ def _run_docling_task(
             )
 
         return result_key
-    except Exception as e:
+    except (Exception, _JobTimeoutInterrupt) as raw_exc:
+        if isinstance(raw_exc, _JobTimeoutInterrupt):
+            active_penalty = _active_death_penalty.get()
+            e: Exception = (
+                active_penalty.build_timeout_exception()
+                if active_penalty is not None
+                else JobTimeoutException(str(raw_exc))
+            )
+        else:
+            e = raw_exc
         if on_failure:
             on_failure(task, e, source_info)
         else:
@@ -314,6 +397,8 @@ def _run_docling_task(
                     error_message=build_public_task_error(e),
                 ).model_dump_json(),
             )
+        if isinstance(raw_exc, _JobTimeoutInterrupt):
+            raise e from None
         raise
     finally:
         with phase_cm("cleanup"):
@@ -322,6 +407,9 @@ def _run_docling_task(
 
 
 class CustomRQWorker(SimpleWorker):
+    if hasattr(signal, "SIGALRM"):
+        death_penalty_class = _UnignorableDeathPenalty
+
     def __init__(
         self,
         *args,
