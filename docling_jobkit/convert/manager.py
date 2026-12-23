@@ -1083,6 +1083,10 @@ class DoclingConverterManager:
                 "source": "custom",
                 "options": preset_options,
             }
+        if self.config.default_ocr_preset in self.config.custom_ocr_presets:
+            self.ocr_preset_registry["default"] = self.ocr_preset_registry[
+                self.config.default_ocr_preset
+            ]
 
         # Chunking Registry
         self.chunking_preset_registry: dict[str, ChunkingPresetInfo] = {}

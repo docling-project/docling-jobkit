@@ -26,23 +26,32 @@ def test_custom_layout_is_default_alias():
 
 
 def test_default_ocr_preset_does_not_override_explicit_auto():
-    manager = DoclingConverterManager(
-        DoclingConverterManagerConfig(
-            default_ocr_preset="remote",
-            custom_ocr_presets={
-                "remote": {
-                    "kind": "kserve_v2_ocr",
-                    "url": "http://localhost:8000",
-                    "model_name": "ocr",
-                }
-            },
+    for preset_id in ("remote", "kserve_v2_ocr"):
+        manager = DoclingConverterManager(
+            DoclingConverterManagerConfig(
+                default_ocr_preset=preset_id,
+                custom_ocr_presets={
+                    preset_id: {
+                        "kind": "kserve_v2_ocr",
+                        "url": "http://localhost:8000",
+                        "model_name": "ocr",
+                    }
+                },
+            )
         )
-    )
-    assert manager._parse_ocr_options(ConvertDocumentsOptions()).kind == "kserve_v2_ocr"
-    assert (
-        manager._parse_ocr_options(ConvertDocumentsOptions(ocr_preset="auto")).kind
-        == "auto"
-    )
+        expected = manager._parse_ocr_options(
+            ConvertDocumentsOptions(ocr_preset=preset_id)
+        )
+        assert expected.kind == "kserve_v2_ocr"
+        assert manager._parse_ocr_options(ConvertDocumentsOptions()) == expected
+        assert (
+            manager._parse_ocr_options(ConvertDocumentsOptions(ocr_preset="default"))
+            == expected
+        )
+        assert (
+            manager._parse_ocr_options(ConvertDocumentsOptions(ocr_preset="auto")).kind
+            == "auto"
+        )
 
 
 def test_picture_threshold_preserves_preset_and_explicit_override():
