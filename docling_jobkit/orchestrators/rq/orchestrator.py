@@ -106,10 +106,44 @@ _WATCHDOG_GRACE_PERIOD = (
 )
 _RQ_JOB_GONE = _RQJobGone()
 _TASK_METADATA_PREFIX = "docling:tasks:"
+_TERMINAL_TASK_STATUSES = (TaskStatus.SUCCESS, TaskStatus.FAILURE)
+_METADATA_GUARD_MAX_ATTEMPTS = 3
+_RQ_PENDING_JOB_STATUSES = (JobStatus.QUEUED, JobStatus.SCHEDULED, JobStatus.DEFERRED)
 
 
 def _encode_document_stream(source: "DocumentStream") -> str:
     return base64.b64encode(source.stream.read()).decode()
+
+
+def _read_stored_task_status(
+    payload: bytes | str | None,
+) -> tuple[bool, TaskStatus | None]:
+    """Return ``(present, status)`` without deserializing the task.
+
+    An unreadable record is present but has no readable status.
+    """
+    if payload is None:
+        return False, None
+    try:
+        if isinstance(payload, (bytes, bytearray)):
+            payload = payload.decode("utf-8")
+        data = json.loads(payload)
+        if not isinstance(data, dict) or not isinstance(data.get("task_status"), str):
+            return True, None
+        return True, TaskStatus(data["task_status"])
+    except (TypeError, ValueError):
+        return True, None
+
+
+def _parse_rq_job_status(raw: bytes | str | None) -> JobStatus | None:
+    if raw is None:
+        return None
+    try:
+        if isinstance(raw, (bytes, bytearray)):
+            raw = raw.decode("utf-8")
+        return JobStatus(raw)
+    except ValueError:
+        return None
 
 
 class RQOrchestrator(BaseOrchestrator):
@@ -536,13 +570,66 @@ class RQOrchestrator(BaseOrchestrator):
             data = task.model_dump(mode="json", serialize_as_any=True)
             data["task_status"] = task.task_status.value
             data["processing_meta"] = meta
-            await self._async_redis_conn.set(
-                f"{_TASK_METADATA_PREFIX}{task.task_id}:metadata",
-                json.dumps(data),
-                ex=self.config.results_ttl,
+            key = f"{_TASK_METADATA_PREFIX}{task.task_id}:metadata"
+            payload = json.dumps(data)
+            if task.task_status in _TERMINAL_TASK_STATUSES:
+                await self._async_redis_conn.set(
+                    key,
+                    payload,
+                    ex=self.config.results_ttl,
+                )
+                return
+            await self._store_active_task_metadata(
+                key, payload, task.task_id, task.task_status
             )
         except Exception as exc:
             _log.error(f"Store task {task.task_id}: {exc}")
+
+    async def _store_active_task_metadata(
+        self, key: str, payload: str, task_id: str, incoming_status: TaskStatus
+    ) -> None:
+        """Write without expiry unless a terminal record is still present."""
+        for attempt in range(1, _METADATA_GUARD_MAX_ATTEMPTS + 1):
+            try:
+                async with self._async_redis_conn.pipeline() as pipe:
+                    await pipe.watch(key)
+                    stored = await pipe.get(key)
+                    present, stored_status = _read_stored_task_status(stored)
+                    if present and stored_status is None:
+                        raise ValueError("stored task metadata is malformed")
+                    if stored_status in _TERMINAL_TASK_STATUSES:
+                        _log.debug(
+                            f"Store task {task_id}: terminal metadata kept, "
+                            f"active write skipped"
+                        )
+                        return
+                    if (
+                        stored_status is TaskStatus.STARTED
+                        and incoming_status is TaskStatus.PENDING
+                    ):
+                        job_key = Job.key_for(task_id)
+                        await pipe.watch(job_key)
+                        rq_status = _parse_rq_job_status(
+                            await pipe.hget(job_key, "status")
+                        )
+                        if rq_status not in _RQ_PENDING_JOB_STATUSES:
+                            _log.debug(
+                                f"Store task {task_id}: started metadata kept, "
+                                f"pending write skipped"
+                            )
+                            return
+                    pipe.multi()
+                    pipe.set(key, payload)
+                    await pipe.execute()
+                return
+            except redis.exceptions.WatchError:
+                _log.debug(
+                    f"Store task {task_id}: metadata contention, "
+                    f"attempt {attempt} of {_METADATA_GUARD_MAX_ATTEMPTS}"
+                )
+        raise RuntimeError(
+            f"metadata contention exceeded {_METADATA_GUARD_MAX_ATTEMPTS} attempts"
+        )
 
     async def _reap_zombie_tasks(self) -> None:
         while True:
