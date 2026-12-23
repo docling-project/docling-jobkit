@@ -124,35 +124,23 @@ def _read_stored_task_status(
     """
     if payload is None:
         return False, None
-    if isinstance(payload, (bytes, bytearray)):
-        try:
+    try:
+        if isinstance(payload, (bytes, bytearray)):
             payload = payload.decode("utf-8")
-        except UnicodeDecodeError:
-            return True, None
-    try:
         data = json.loads(payload)
+        if not isinstance(data, dict) or not isinstance(data.get("task_status"), str):
+            return True, None
+        return True, TaskStatus(data["task_status"])
     except (TypeError, ValueError):
-        return True, None
-    if not isinstance(data, dict):
-        return True, None
-    raw_status = data.get("task_status")
-    if not isinstance(raw_status, str):
-        return True, None
-    try:
-        return True, TaskStatus(raw_status)
-    except ValueError:
         return True, None
 
 
 def _parse_rq_job_status(raw: bytes | str | None) -> JobStatus | None:
     if raw is None:
         return None
-    if isinstance(raw, (bytes, bytearray)):
-        try:
-            raw = raw.decode("utf-8")
-        except UnicodeDecodeError:
-            return None
     try:
+        if isinstance(raw, (bytes, bytearray)):
+            raw = raw.decode("utf-8")
         return JobStatus(raw)
     except ValueError:
         return None
